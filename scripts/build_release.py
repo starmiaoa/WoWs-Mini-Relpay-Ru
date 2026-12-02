@@ -24,9 +24,6 @@ PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
 BUILD_ROOT = PROJECT_ROOT / "build" / "nuitka"
 DIST_ROOT = PROJECT_ROOT / "dist"
 DIST_APP_DIR = DIST_ROOT / "WoWs-Mini-Relpay-Ru"
-ZIP_OUT_PATH = DIST_ROOT / "WoWs-Mini-Relpay-Ru-win64.zip"
-SEVENZ_OUT_PATH = DIST_ROOT / "WoWs-Mini-Relpay-Ru-win64.7z"
-SETUP_EXE_OUT_PATH = DIST_ROOT / "WoWs-Mini-Relpay-Ru-Setup-win64.exe"
 
 PUBLISHER = "starmiaoa"
 PRODUCT_NAME = "WoWs-Mini-Relpay-Ru"
@@ -111,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
     app_ver = _read_project_version()
     win_ver = _to_win_four_part_version(app_ver)
     icon_path = _ensure_icon()
+
+    zip_out_path = DIST_ROOT / f"{PRODUCT_NAME}-v{app_ver}-win64.zip"
+    sevenz_out_path = DIST_ROOT / f"{PRODUCT_NAME}-v{app_ver}-win64.7z"
+    setup_exe_out_path = DIST_ROOT / f"{PRODUCT_NAME}-v{app_ver}-Setup-win64.exe"
 
     BUILD_ROOT.mkdir(parents=True, exist_ok=True)
     DIST_ROOT.mkdir(parents=True, exist_ok=True)
@@ -248,21 +249,27 @@ def main(argv: list[str] | None = None) -> int:
     sevenz_mb: float | None = None
     setup_mb: float | None = None
     if not args.skip_archives:
-        print(f"[4/6] 正在打包 ZIP 便携包 -> {ZIP_OUT_PATH.name} ...")
-        if ZIP_OUT_PATH.exists():
-            ZIP_OUT_PATH.unlink()
-        with zipfile.ZipFile(ZIP_OUT_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        # 清理旧版残留发布包，防止误传旧文件
+        for stale_pat in (
+            f"{PRODUCT_NAME}-*win64.zip",
+            f"{PRODUCT_NAME}-*win64.7z",
+            f"{PRODUCT_NAME}-*Setup-win64.exe",
+        ):
+            for stale_file in DIST_ROOT.glob(stale_pat):
+                if stale_file.is_file():
+                    stale_file.unlink()
+
+        print(f"[4/6] 正在打包 ZIP 便携包 -> {zip_out_path.name} ...")
+        with zipfile.ZipFile(zip_out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for file_path in sorted(DIST_APP_DIR.rglob("*")):
                 if file_path.is_file():
                     arcname = Path(PRODUCT_NAME) / file_path.relative_to(DIST_APP_DIR)
                     zf.write(file_path, arcname=str(arcname))
-        zip_mb = ZIP_OUT_PATH.stat().st_size / (1024 * 1024)
+        zip_mb = zip_out_path.stat().st_size / (1024 * 1024)
 
-        print(f"[5/6] 正在打包 7z 便携包 -> {SEVENZ_OUT_PATH.name} ...")
+        print(f"[5/6] 正在打包 7z 便携包 -> {sevenz_out_path.name} ...")
         sevenz_exe = _find_7z_exe()
         if sevenz_exe:
-            if SEVENZ_OUT_PATH.exists():
-                SEVENZ_OUT_PATH.unlink()
             zres = subprocess.run(
                 [
                     sevenz_exe,
@@ -271,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                     "-m0=lzma2",
                     "-mx=9",
                     "-mmt=on",
-                    str(SEVENZ_OUT_PATH),
+                    str(sevenz_out_path),
                     PRODUCT_NAME,
                 ],
                 cwd=DIST_ROOT,
@@ -279,15 +286,13 @@ def main(argv: list[str] | None = None) -> int:
             if zres.returncode != 0:
                 print(f"[错误] 7-Zip 打包失败，退出码: {zres.returncode}")
                 return zres.returncode
-            sevenz_mb = SEVENZ_OUT_PATH.stat().st_size / (1024 * 1024)
+            sevenz_mb = sevenz_out_path.stat().st_size / (1024 * 1024)
         else:
             print("[警告] 未检测到 7-Zip (7z.exe)，跳过 .7z 打包。")
 
-        print(f"[6/6] 正在使用 Inno Setup 编译并签名 EXE 安装包 -> {SETUP_EXE_OUT_PATH.name} ...")
+        print(f"[6/6] 正在使用 Inno Setup 编译并签名 EXE 安装包 -> {setup_exe_out_path.name} ...")
         iscc_exe = _find_iscc_exe()
         if iscc_exe and INNO_SCRIPT.is_file():
-            if SETUP_EXE_OUT_PATH.exists():
-                SETUP_EXE_OUT_PATH.unlink()
             ires = subprocess.run(
                 [
                     iscc_exe,
@@ -301,19 +306,19 @@ def main(argv: list[str] | None = None) -> int:
             if ires.returncode != 0:
                 print(f"[错误] Inno Setup 编译安装包失败，退出码: {ires.returncode}")
                 return ires.returncode
-            if not SETUP_EXE_OUT_PATH.is_file():
-                print(f"[错误] 未找到生成的安装包: {SETUP_EXE_OUT_PATH}")
+            if not setup_exe_out_path.is_file():
+                print(f"[错误] 未找到生成的安装包: {setup_exe_out_path}")
                 return 1
             if not args.no_sign:
                 setup_sig = sign_executable(
-                    SETUP_EXE_OUT_PATH,
+                    setup_exe_out_path,
                     auto_init_self_signed=(not args.allow_unsigned),
                     allow_unsigned=args.allow_unsigned,
                     publisher=PUBLISHER,
                 )
                 if setup_sig:
                     print(f"  安装包签名 : {setup_sig.get('SignerSubject')}")
-            setup_mb = SETUP_EXE_OUT_PATH.stat().st_size / (1024 * 1024)
+            setup_mb = setup_exe_out_path.stat().st_size / (1024 * 1024)
         else:
             print("[警告] 未检测到 Inno Setup (ISCC.exe)，跳过 EXE 安装包编译。")
 
@@ -328,11 +333,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  独立版目录 : {DIST_APP_DIR} ({dir_mb:.1f} MB)")
     print(f"  主程序 EXE : {exe_path}")
     if zip_mb is not None:
-        print(f"  ZIP 便携包 : {ZIP_OUT_PATH} ({zip_mb:.1f} MB)")
+        print(f"  ZIP 便携包 : {zip_out_path} ({zip_mb:.1f} MB)")
     if sevenz_mb is not None:
-        print(f"  7z  便携包 : {SEVENZ_OUT_PATH} ({sevenz_mb:.1f} MB)")
+        print(f"  7z  便携包 : {sevenz_out_path} ({sevenz_mb:.1f} MB)")
     if setup_mb is not None:
-        print(f"  EXE 安装包 : {SETUP_EXE_OUT_PATH} ({setup_mb:.1f} MB)")
+        print(f"  EXE 安装包 : {setup_exe_out_path} ({setup_mb:.1f} MB)")
     return 0
 
 

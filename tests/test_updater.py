@@ -37,9 +37,9 @@ def test_version_parsing_and_comparison() -> None:
 
 def test_select_best_asset_by_runtime_mode() -> None:
     assets = [
-        ReleaseAsset("WoWs-Mini-Relpay-Ru-win64.7z", "https://example.com/a.7z", 50_000_000),
-        ReleaseAsset("WoWs-Mini-Relpay-Ru-win64.zip", "https://example.com/a.zip", 76_000_000),
-        ReleaseAsset("WoWs-Mini-Relpay-Ru-Setup-win64.exe", "https://example.com/setup.exe", 52_000_000),
+        ReleaseAsset("WoWs-Mini-Relpay-Ru-v0.2.2-win64.7z", "https://example.com/a.7z", 50_000_000),
+        ReleaseAsset("WoWs-Mini-Relpay-Ru-v0.2.2-win64.zip", "https://example.com/a.zip", 76_000_000),
+        ReleaseAsset("WoWs-Mini-Relpay-Ru-v0.2.2-Setup-win64.exe", "https://example.com/setup.exe", 52_000_000),
     ]
     # 便携版优先拉取 ZIP 做原地无损覆盖
     a_port, m_port = select_best_asset(assets, compiled=True, installed=False)
@@ -102,6 +102,7 @@ def test_check_for_updates_api_and_403_redirect_fallback() -> None:
     assert info2.has_update is True
     assert info2.latest_version == "0.2.6"
     assert info2.update_mode == "installer"
+    assert info2.selected_asset is not None and info2.selected_asset.name == "WoWs-Mini-Relpay-Ru-v0.2.6-Setup-win64.exe"
 
 
 def test_download_validate_and_portable_unicode_script(tmp_path: Path) -> None:

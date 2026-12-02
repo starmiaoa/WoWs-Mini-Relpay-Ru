@@ -56,7 +56,7 @@ DEATH_ID_TO_FRAG_ICON = {
     21: "icon_frag_atba.png",
     22: "icon_frag_skip.png",
     23: "icon_frag_torpedo.png",
-    24: "icon_frag_missile.png",
+    24: "icon_frag_rocket.png",
     25: "icon_frag_bomb.png",
     28: "icon_frag_depthbomb.png",
 }

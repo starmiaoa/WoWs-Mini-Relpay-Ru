@@ -244,6 +244,7 @@ RESULT_KEY_MAP = {
     "失败": "result_defeat",
     "平局": "result_draw",
     "战斗结束": "result_ended",
+    "回放结束": "result_replay_ended",
 }
 
 
@@ -305,10 +306,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "hud_killfeed_empty": "暂无击沉记录",
         "hud_unknown_ship": "未知",
         "hud_final_score": "最终比分  {ally} : {enemy}",
+        "hud_early_exit_score": "战局尚未结束 · 退出时比分  {ally} : {enemy}",
+        "hud_early_exit_with_result": "退出时比分  {ally} : {enemy} · 战后结算：{outcome}",
         "result_victory": "胜利",
         "result_defeat": "失败",
         "result_draw": "平局",
         "result_ended": "战斗结束",
+        "result_replay_ended": "回放结束",
         # ---- GUI 标签页 ----
         "tab_replays": "回放",
         "tab_advanced": "高级",
@@ -470,10 +474,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "hud_killfeed_empty": "暫無擊沉紀錄",
         "hud_unknown_ship": "未知",
         "hud_final_score": "最終比分  {ally} : {enemy}",
+        "hud_early_exit_score": "戰局尚未結束 · 退出時比分  {ally} : {enemy}",
+        "hud_early_exit_with_result": "退出時比分  {ally} : {enemy} · 戰後結算：{outcome}",
         "result_victory": "勝利",
         "result_defeat": "失敗",
         "result_draw": "平手",
         "result_ended": "戰鬥結束",
+        "result_replay_ended": "重播結束",
         # ---- GUI 标签页 ----
         "tab_replays": "重播",
         "tab_advanced": "進階",
@@ -635,10 +642,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "hud_killfeed_empty": "Уничтожений пока нет",
         "hud_unknown_ship": "Неизв.",
         "hud_final_score": "Итоговый счёт  {ally} : {enemy}",
+        "hud_early_exit_score": "Бой не завершён · Счёт  {ally} : {enemy}",
+        "hud_early_exit_with_result": "Счёт при выходе  {ally} : {enemy} · Итог: {outcome}",
         "result_victory": "ПОБЕДА",
         "result_defeat": "ПОРАЖЕНИЕ",
         "result_draw": "НИЧЬЯ",
         "result_ended": "БОЙ ЗАВЕРШЁН",
+        "result_replay_ended": "РЕПЛЕЙ ЗАВЕРШЁН",
         # ---- GUI Tabs ----
         "tab_replays": "Реплеи",
         "tab_advanced": "Дополнительно",
@@ -800,10 +810,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "hud_killfeed_empty": "No ships destroyed yet",
         "hud_unknown_ship": "Unknown",
         "hud_final_score": "Final Score  {ally} : {enemy}",
+        "hud_early_exit_score": "Battle In Progress · Score  {ally} : {enemy}",
+        "hud_early_exit_with_result": "Exit Score  {ally} : {enemy} · Final: {outcome}",
         "result_victory": "VICTORY",
         "result_defeat": "DEFEAT",
         "result_draw": "DRAW",
         "result_ended": "BATTLE ENDED",
+        "result_replay_ended": "REPLAY ENDED",
         # ---- GUI Tabs ----
         "tab_replays": "Replays",
         "tab_advanced": "Advanced",

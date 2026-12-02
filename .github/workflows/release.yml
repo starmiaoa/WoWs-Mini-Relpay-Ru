@@ -36,9 +36,9 @@ jobs:
         with:
           name: WoWs-Mini-Relpay-Ru-win64
           path: |
-            dist/WoWs-Mini-Relpay-Ru-Setup-win64.exe
-            dist/WoWs-Mini-Relpay-Ru-win64.zip
-            dist/WoWs-Mini-Relpay-Ru-win64.7z
+            dist/WoWs-Mini-Relpay-Ru-v*-Setup-win64.exe
+            dist/WoWs-Mini-Relpay-Ru-v*-win64.zip
+            dist/WoWs-Mini-Relpay-Ru-v*-win64.7z
 
       - name: Check existing GitHub Release
         id: check_release
@@ -59,7 +59,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/WoWs-Mini-Relpay-Ru-Setup-win64.exe
-            dist/WoWs-Mini-Relpay-Ru-win64.zip
-            dist/WoWs-Mini-Relpay-Ru-win64.7z
+            dist/WoWs-Mini-Relpay-Ru-v*-Setup-win64.exe
+            dist/WoWs-Mini-Relpay-Ru-v*-win64.zip
+            dist/WoWs-Mini-Relpay-Ru-v*-win64.7z
           generate_release_notes: true

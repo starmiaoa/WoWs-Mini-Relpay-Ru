@@ -32,7 +32,7 @@ class PacketIdMap:
     player_position: int = 0x2E
 
 
-# 默认适配 Lesta 25.x / 26.x+（已针对 26.11.1 全量包流实测验证）
+# 默认适配 Lesta 25.x / 26.x+（已针对 26.11.1 / 26.12.0 全量包流实测验证）
 LESTA_26_PACKETS = PacketIdMap()
 
 # 若需兼容更早的 Lesta 13.x 历史回放，可按主版本回退

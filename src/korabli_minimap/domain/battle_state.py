@@ -241,6 +241,9 @@ class BattleStateMachine:
         self.hold_rules: list[dict[str, Any]] = []
         self.win_team: int | None = None
         self.finish_reason: int | None = None
+        self.battle_ended_in_replay: bool = False
+        self.post_battle_win_team: int | None = None
+        self.post_battle_finish_reason: int | None = None
 
         # 主角战绩（按 (weapon_type, stat_type) 汇总）
         self.damage_stat_map: dict[tuple[int, int], tuple[int, float]] = {}
@@ -250,6 +253,7 @@ class BattleStateMachine:
         self.frames: list[BattleFrame] = []
         self._last_snapshot_time_left: int | None = None
         self._last_snapshot_clock: float = -999.0
+        self._max_valid_clock: float = 0.0
         self._next_sample_clock: float | None = None
         self._sampling_active: bool = False
         self._battle_started: bool = False
@@ -262,6 +266,13 @@ class BattleStateMachine:
         self.max_concurrent_smokes: int = 0
         self.max_concurrent_unspotted: int = 0
         self.unknown_packet_counts: dict[int, int] = {}
+
+    def set_post_battle_result(self, winner_team_id: int | None, finish_reason: int | None) -> None:
+        """记录 Block 1 赛后包中的服务端权威胜负（仅作辅助参考，不替代回放流本身是否已结束）。"""
+        if winner_team_id is not None and winner_team_id >= -1:
+            self.post_battle_win_team = int(winner_team_id)
+        if finish_reason is not None and finish_reason > 0:
+            self.post_battle_finish_reason = int(finish_reason)
 
     def set_player_avatar(self, avatar_id: int) -> None:
         self.player_avatar_id = avatar_id
@@ -431,6 +442,7 @@ class BattleStateMachine:
                     max_hp=m.max_hp,
                     main_battery_range_m=m.main_battery_range_m,
                     division_id=m.division_id,
+                    chat_sender_id=m.chat_sender_id,
                 )
 
     # ---------------- 实体与位置事件 ----------------
@@ -668,17 +680,26 @@ class BattleStateMachine:
             self.battle_stage = int(full_state["battleStage"])
             if self.battle_stage == 0:
                 self._battle_started = True
+            elif self.battle_stage == 3:
+                self.battle_ended_in_replay = True
         if "duration" in full_state and int(full_state["duration"]) > 0:
             self.battle_duration = int(full_state["duration"])
         if "timeLeft" in full_state:
             self.time_left = int(full_state["timeLeft"])
         if "battleResult" in full_state and isinstance(full_state["battleResult"], dict):
             br = full_state["battleResult"]
-            wt = br.get("winnerTeamId")
-            if wt is not None and int(wt) >= 0:
-                self.win_team = int(wt)
-            if "finishReason" in br:
-                self.finish_reason = int(br["finishReason"])
+            raw_wt = br.get("winnerTeamId")
+            raw_fr = br.get("finishReason")
+            wt_int = int(raw_wt) if raw_wt is not None else None
+            fr_int = int(raw_fr) if raw_fr is not None else None
+            # 俄服开局初始值为 {'winnerTeamId': -2, 'finishReason': 0}（表示尚未结算）；
+            # 真正结算时 finishReason > 0 或 winnerTeamId >= -1（-1=平局，0/1=胜方阵营）
+            if (fr_int is not None and fr_int > 0) or (wt_int is not None and wt_int >= -1):
+                if wt_int is not None and wt_int >= -1:
+                    self.win_team = wt_int
+                if fr_int is not None and fr_int > 0:
+                    self.finish_reason = fr_int
+                self.battle_ended_in_replay = True
 
         st = full_state.get("state")
         if isinstance(st, dict):
@@ -715,6 +736,8 @@ class BattleStateMachine:
 
     def on_clock_tick(self, clock: float) -> None:
         """在均匀步长采样模式下按战局时钟推进采样帧（实现倍速与输出帧率解耦）。"""
+        if clock > self._max_valid_clock:
+            self._max_valid_clock = clock
         if not self._uniform_sampling or not self._sampling_active or self._battle_ended:
             return
         if self._next_sample_clock is None or clock < self._next_sample_clock:
@@ -729,6 +752,7 @@ class BattleStateMachine:
             self._next_sample_clock = clock + self.seconds_per_frame
 
     def on_battle_end(self, clock: float) -> None:
+        self.battle_ended_in_replay = True
         if not self._battle_ended:
             self._emit_frame(clock)
             self._battle_ended = True
@@ -1407,33 +1431,43 @@ class BattleStateMachine:
             smoothed.append(replace(frame, ships=new_ships) if new_ships is not None else frame)
         return smoothed
 
+    def _winner_team_to_result_zh(self, winner_team: int | None) -> str | None:
+        if winner_team is None or winner_team < -1:
+            return None
+        if winner_team == self.ally_team_id:
+            return "胜利"
+        if winner_team == self.enemy_team_id:
+            return "失败"
+        return "平局"
+
     def build_timeline(self, extra_diagnostics: dict[str, Any] | None = None) -> BattleTimeline:
+        # 若主视角在战斗结束前退出，补发退出前的最后一帧状态，避免丢失退出前最后数秒的关键事件
+        if (
+            not self._battle_ended
+            and self._sampling_active
+            and self._max_valid_clock > self._last_snapshot_clock + 0.05
+        ):
+            self._emit_frame(self._max_valid_clock)
         if not self.frames and self.ships:
-            self._emit_frame(0.0)
+            self._emit_frame(self._max_valid_clock)
         smoothed_frames = self._apply_smooth_plane_interpolation()
         smoothed_frames = self._apply_smooth_ship_interpolation(smoothed_frames)
 
-        # 推断胜负文案
-        if self.win_team is not None:
-            if self.win_team == self.ally_team_id:
-                result_zh = "胜利"
-            elif self.win_team == self.enemy_team_id:
-                result_zh = "失败"
-            else:
-                result_zh = "平局"
+        # 严格区分「回放记录到战局真正结束」与「主视角提前退出导致录像终止」：
+        # 严禁在未收到真实结算包时按退出瞬间的比分猜测胜负！
+        post_battle_result_zh: str | None = None
+        if self.battle_ended_in_replay:
+            effective_win = self.win_team if self.win_team is not None else self.post_battle_win_team
+            result_zh = self._winner_team_to_result_zh(effective_win) or "战斗结束"
         else:
-            # 若回放未记录到 battleResult，按终局比分兜底
-            a_sc = self.team_scores.get(self.ally_team_id, 0)
-            e_sc = self.team_scores.get(self.enemy_team_id, 0)
-            if a_sc > e_sc:
-                result_zh = "胜利"
-            elif e_sc > a_sc:
-                result_zh = "失败"
-            else:
-                result_zh = "战斗结束"
+            effective_win = self.post_battle_win_team
+            result_zh = "回放结束"
+            post_battle_result_zh = self._winner_team_to_result_zh(self.post_battle_win_team)
 
         diag: dict[str, Any] = {
             "total_frames": len(self.frames),
+            "battle_ended": self.battle_ended_in_replay,
+            "post_battle_result_zh": post_battle_result_zh,
             "ship_count": len(self.ships),
             "ship_zh_resolved": sum(
                 1 for s in self.ships.values() if not s.meta.zh_name.startswith("未知战舰")
@@ -1467,9 +1501,11 @@ class BattleStateMachine:
             player_vehicle_id=self.player_vehicle_id,
             ally_team_id=self.ally_team_id,
             enemy_team_id=self.enemy_team_id,
-            win_team=self.win_team,
+            win_team=effective_win,
             result_zh=result_zh,
             ships_meta={vid: s.meta for vid, s in self.ships.items()},
             frames=smoothed_frames,
             diagnostics=diag,
+            battle_ended=self.battle_ended_in_replay,
+            post_battle_result_zh=post_battle_result_zh,
         )

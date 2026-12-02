@@ -1073,33 +1073,62 @@ class MinimapFrameRenderer:
         a = max(0.0, min(1.0, alpha_scale))
 
         d.rectangle([0, 0, MINIMAP_SIZE, MINIMAP_SIZE], fill=(6, 8, 12, int(155 * a)))
-        if self.timeline.result_zh == "胜利":
+        battle_ended = bool(getattr(self.timeline, "battle_ended", True))
+        post_res_zh = getattr(self.timeline, "post_battle_result_zh", None)
+
+        if battle_ended and self.timeline.result_zh == "胜利":
             accent = self.theme.ally_color
-        elif self.timeline.result_zh == "失败":
+        elif battle_ended and self.timeline.result_zh == "失败":
             accent = self.theme.enemy_color
         else:
             accent = self.theme.neutral_color
 
+        title_text = translate_result_banner(
+            self.timeline.result_zh if battle_ended else "回放结束",
+            self.lang,
+        )
+        if battle_ended:
+            sub_text = self._t("hud_final_score", ally=frame.ally_score, enemy=frame.enemy_score)
+        elif post_res_zh:
+            sub_text = self._t(
+                "hud_early_exit_with_result",
+                ally=frame.ally_score,
+                enemy=frame.enemy_score,
+                outcome=translate_result_banner(post_res_zh, self.lang),
+            )
+        else:
+            sub_text = self._t("hud_early_exit_score", ally=frame.ally_score, enemy=frame.enemy_score)
+
+        title_font = self.fonts.get(46 if (not battle_ended and self.lang in ("ru", "en")) else (50 if self.lang in ("ru", "en") else 54), bold=True)
+        sub_font = self.fonts.get(20 if not battle_ended else 22, bold=True)
+
+        tb = d.textbbox((0, 0), title_text, font=title_font)
+        sb = d.textbbox((0, 0), sub_text, font=sub_font)
+        content_w = max(tb[2] - tb[0], sb[2] - sb[0])
+        box_w = min(MINIMAP_SIZE - 48, max(540, content_w + 88))
+        x0 = (MINIMAP_SIZE - box_w) // 2
+        x1 = x0 + box_w
+
         cy = MINIMAP_SIZE // 2
         d.rectangle(
-            [160, cy - 72, MINIMAP_SIZE - 160, cy + 70],
+            [x0, cy - 72, x1, cy + 70],
             fill=(10, 12, 16, int(210 * a)),
             outline=(accent[0], accent[1], accent[2], int(215 * a)),
             width=1,
         )
-        d.line([(160, cy - 72), (MINIMAP_SIZE - 160, cy - 72)], fill=(accent[0], accent[1], accent[2], int(255 * a)), width=3)
+        d.line([(x0, cy - 72), (x1, cy - 72)], fill=(accent[0], accent[1], accent[2], int(255 * a)), width=3)
 
         d.text(
             (MINIMAP_SIZE // 2, cy - 16),
-            translate_result_banner(self.timeline.result_zh, self.lang),
-            font=self.fonts.get(50 if self.lang in ("ru", "en") else 54, bold=True),
+            title_text,
+            font=title_font,
             fill=(255, 255, 255, int(255 * a)),
             anchor="mm",
         )
         d.text(
             (MINIMAP_SIZE // 2, cy + 36),
-            self._t("hud_final_score", ally=frame.ally_score, enemy=frame.enemy_score),
-            font=self.fonts.get(22, bold=True),
+            sub_text,
+            font=sub_font,
             fill=(accent[0], accent[1], accent[2], int(245 * a)),
             anchor="mm",
         )

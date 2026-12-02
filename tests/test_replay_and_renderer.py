@@ -385,3 +385,207 @@ def test_minimap_ship_labels_always_anchored_below_icon(tmp_path: Path) -> None:
     assert diff_ys, "预期应绘制出船名像素差异"
     assert min(diff_ys) >= int(top_ship_py) + 10, f"检测到船名漂移到了图标上方: min_y={min(diff_ys)}, ship_py={top_ship_py}"
 
+
+def test_0x1d_roster_schema_shift_2611_2612_and_future() -> None:
+    """验证 0x1d 名单锚点解析兼容 26.11.1（42键）、26.12.0（43键，新增 masteryTier）及未来字段偏移。"""
+    import zlib
+    import msgpack
+    from korabli_minimap.parser.replay_parser import _extract_roster_from_0x1d
+
+    def _pack_roster(players_kv: list[dict[int, object]]) -> bytes:
+        # 填充到 >500B 以匹配真实 0x1d 解压长度阈值
+        padded = []
+        for idx, kv in enumerate(players_kv):
+            row = [[k, v] for k, v in sorted(kv.items())]
+            row.append([99, f"padding_{idx}_" + ("x" * 260)])
+            padded.append(row)
+        raw = msgpack.packb(padded, use_bin_type=True)
+        return b"\x00" * 30 + zlib.compress(raw)
+
+    # 1. 26.11.1 布局（shipConfigDump=37, vehicle_id=38, playerMode=31）
+    p_2611 = [
+        {
+            0: 10001, 3: 500001, 8: "PEKO",
+            9: {"paramsId": 1, "learnedSkills": [[]]},
+            11: {"KILLS": [0, 10], "VICTORIES": [0, 5]},
+            15: 77701, 28: 46, 29: 83050, 30: "Hero2611",
+            31: {"playerModeType": 0, "observedTeamId": 0},
+            32: 99001, 35: "RU", 36: {"hull": "A_Hull"},
+            37: msgpack.ExtType(3, b"cfg"), 38: 500002,
+            39: 4073633616, 40: 4251578288, 41: 0, 42: False,
+        },
+        {
+            0: 10002, 3: 500003, 8: "ENM",
+            9: {"paramsId": 2, "learnedSkills": [[]]},
+            11: {"KILLS": [0, 2], "VICTORIES": [0, 1]},
+            15: 77702, 28: 5, 29: 44400, 30: "Foe2611",
+            31: {"playerModeType": 0, "observedTeamId": 1},
+            32: 0, 35: "RU", 36: {"hull": "A_Hull"},
+            37: msgpack.ExtType(3, b"cfg"), 38: 500004,
+            39: 4179539920, 40: 4179539920, 41: 1, 42: False,
+        },
+    ]
+    res_2611 = _extract_roster_from_0x1d(_pack_roster(p_2611))
+    assert len(res_2611) == 2
+    assert res_2611[0]["vehicle_id"] == 500002
+    assert res_2611[0]["ship_params_id"] == 4073633616
+    assert res_2611[0]["max_hp"] == 83050
+    assert res_2611[0]["player_name"] == "Hero2611"
+    assert res_2611[0]["division_id"] == 99001
+    assert res_2611[0]["clan_tag"] == "PEKO"
+    assert res_2611[0]["chat_sender_id"] == 77701
+    assert res_2611[0]["team_id"] == 0
+
+    # 2. 26.12.0 布局（key 29 插入 masteryTier，>=29 全部 +1，key 38 为 ExtType）
+    p_2612 = [
+        {
+            0: 20001, 3: 177959, 8: "AV-PL",
+            9: {"paramsId": 1, "learnedSkills": [[]]},
+            11: {"KILLS": [0, 676], "VICTORIES": [0, 309]},
+            15: 272816, 28: 93, 29: 0, 30: 105200, 31: "Hero2612",
+            32: {"playerModeType": 0, "observedTeamId": 1},
+            33: 205436, 36: "RU", 37: {"hull": "A_Hull"},
+            38: msgpack.ExtType(3, b"cfg2612"), 39: 177960,
+            40: 4178523888, 41: 4251578288, 42: 1, 43: False,
+        },
+        {
+            0: 20002, 3: 177961, 8: "IRONE",
+            9: {"paramsId": 2, "learnedSkills": [[]]},
+            11: {"KILLS": [0, 28], "VICTORIES": [0, 12]},
+            15: 134503692, 28: 12, 29: 0, 30: 86450, 31: "Foe2612",
+            32: {"playerModeType": 0, "observedTeamId": 0},
+            33: 0, 36: "RU", 37: {"hull": "A_Hull"},
+            38: msgpack.ExtType(3, b"cfg2612"), 39: 177962,
+            40: 4074714576, 41: 4074714576, 42: 0, 43: False,
+        },
+    ]
+    res_2612 = _extract_roster_from_0x1d(_pack_roster(p_2612))
+    assert len(res_2612) == 2
+    assert res_2612[0]["vehicle_id"] == 177960
+    assert res_2612[0]["ship_params_id"] == 4178523888
+    assert res_2612[0]["max_hp"] == 105200
+    assert res_2612[0]["player_name"] == "Hero2612"
+    assert res_2612[0]["division_id"] == 205436
+    assert res_2612[0]["clan_tag"] == "AV-PL"
+    assert res_2612[0]["chat_sender_id"] == 272816
+    assert res_2612[0]["team_id"] == 1
+
+    # 3. 未来版本假设再整体偏移 +2（仍应自动锚定成功）
+    p_future = [
+        {
+            0: 30001, 3: 880001, 10: "FUT",
+            11: {"paramsId": 1, "learnedSkills": [[]]},
+            13: {"KILLS": [0, 1], "VICTORIES": [0, 1]},
+            17: 998877, 32: 75000, 33: "FuturePlayer",
+            34: {"playerModeType": 0, "observedTeamId": 0},
+            35: 334455, 39: {"hull": "A_Hull"},
+            40: msgpack.ExtType(3, b"cfg_future"), 41: 880002,
+            42: 4073633616, 43: 4073633616, 44: 0,
+        },
+        {
+            0: 30002, 3: 880003, 10: "",
+            11: {"paramsId": 2, "learnedSkills": [[]]},
+            13: {"KILLS": [0, 0], "VICTORIES": [0, 0]},
+            17: 998878, 32: 50000, 33: "FutureFoe",
+            34: {"playerModeType": 0, "observedTeamId": 1},
+            35: 0, 39: {"hull": "A_Hull"},
+            40: msgpack.ExtType(3, b"cfg_future"), 41: 880004,
+            42: 4179539920, 43: 4179539920, 44: 1,
+        },
+    ]
+    res_fut = _extract_roster_from_0x1d(_pack_roster(p_future))
+    assert len(res_fut) == 2
+    assert res_fut[0]["vehicle_id"] == 880002
+    assert res_fut[0]["player_name"] == "FuturePlayer"
+    assert res_fut[0]["clan_tag"] == "FUT"
+    assert res_fut[0]["chat_sender_id"] == 998877
+    assert res_fut[0]["division_id"] == 334455
+    assert res_fut[0]["max_hp"] == 75000
+
+
+def test_early_exit_vs_finished_battle_result_and_banner(tmp_path: Path) -> None:
+    """主视角提前退出时不得按当前比分虚构胜负；真实结算（含平局）应准确识别并正常渲染横幅。"""
+    store = _make_dummy_store(tmp_path)
+    meta = {
+        "clientVersionFromExe": "26,12,0,8873943",
+        "mapName": "spaces/47_Sleeping_Giant",
+        "gameType": "RandomBattle",
+        "scenario": "domination_4point",
+        "duration": 1200,
+        "playerName": "hero",
+    }
+
+    def _init_sm() -> BattleStateMachine:
+        sm = BattleStateMachine("early.korablireplay", meta, store, seconds_per_frame=0.8)
+        sm.set_player_vehicle(1001)
+        sm.register_roster(
+            [
+                {"vehicle_id": 1001, "player_name": "hero", "team_id": 0, "ship_params_id": 4073633616, "max_hp": 83450},
+                {"vehicle_id": 2001, "player_name": "foe", "team_id": 1, "ship_params_id": 4179539920, "max_hp": 44400},
+            ]
+        )
+        # 初始 battleResult=(-2, 0) 表示战斗未结束
+        sm.on_battle_logic_sync(
+            {
+                "battleStage": 0,
+                "timeLeft": 600,
+                "battleResult": {"winnerTeamId": -2, "finishReason": 0},
+                "state": {"missions": {"teamsScore": [{"teamId": 0, "score": 480}, {"teamId": 1, "score": 320}]}},
+            },
+            clock=600.0,
+            time_left_changed=True,
+        )
+        sm.on_clock_tick(602.5)
+        return sm
+
+    # 1. 提前退出且无 Block 1：即使我方领先 480:320，也绝不能判成「胜利」
+    sm1 = _init_sm()
+    tl1 = sm1.build_timeline()
+    assert tl1.battle_ended is False
+    assert tl1.win_team is None
+    assert tl1.result_zh == "回放结束"
+    assert tl1.post_battle_result_zh is None
+    assert tl1.frames[-1].clock == 602.5  # 退出前最后时刻已补帧
+    for lang in ("zh_CN", "zh_TW", "ru", "en"):
+        img = MinimapFrameRenderer(tl1, store, RenderConfig(language=lang)).render_frame(tl1.frames[-1], end_banner_alpha=1.0)
+        assert img.size == (CANVAS_W, CANVAS_H)
+
+    # 2. 提前退出但 Block 1 记录了服务端最终胜负：仍标记 battle_ended=False，同时提供 post_battle_result_zh
+    sm2 = _init_sm()
+    sm2.set_post_battle_result(winner_team_id=0, finish_reason=13)
+    tl2 = sm2.build_timeline()
+    assert tl2.battle_ended is False
+    assert tl2.result_zh == "回放结束"
+    assert tl2.post_battle_result_zh == "胜利"
+    for lang in ("zh_CN", "ru", "en"):
+        img = MinimapFrameRenderer(tl2, store, RenderConfig(language=lang)).render_frame(tl2.frames[-1], end_banner_alpha=1.0)
+        assert img.size == (CANVAS_W, CANVAS_H)
+
+    # 3. 战局真正结束（平局 winnerTeamId=-1, finishReason=9）
+    sm3 = _init_sm()
+    sm3.on_battle_logic_sync(
+        {"battleStage": 3, "timeLeft": 0, "battleResult": {"winnerTeamId": -1, "finishReason": 9}},
+        clock=1200.0,
+        time_left_changed=False,
+    )
+    sm3.on_battle_end(1205.0)
+    tl3 = sm3.build_timeline()
+    assert tl3.battle_ended is True
+    assert tl3.win_team == -1
+    assert tl3.result_zh == "平局"
+    assert tl3.post_battle_result_zh is None
+
+    # 4. 战局真正结束（失败 winnerTeamId=1, finishReason=13）
+    sm4 = _init_sm()
+    sm4.on_battle_logic_sync(
+        {"battleStage": 3, "timeLeft": 120, "battleResult": {"winnerTeamId": 1, "finishReason": 13}},
+        clock=1080.0,
+        time_left_changed=False,
+    )
+    sm4.on_battle_end(1088.0)
+    tl4 = sm4.build_timeline()
+    assert tl4.battle_ended is True
+    assert tl4.win_team == 1
+    assert tl4.result_zh == "失败"
+
+

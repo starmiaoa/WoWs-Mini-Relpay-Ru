@@ -136,7 +136,10 @@ def _fetch_release_via_redirect(timeout: float, current_version: str) -> dict[st
     if not m:
         raise RuntimeError(f"无法从 GitHub 发布页解析最新版本号: {final_url}")
     tag = m.group(1)
+    ver_tag = tag if tag.lower().startswith("v") else f"v{tag}"
     dl_base = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}"
+    setup_name = f"WoWs-Mini-Relpay-Ru-{ver_tag}-Setup-win64.exe"
+    zip_name = f"WoWs-Mini-Relpay-Ru-{ver_tag}-win64.zip"
     return {
         "tag_name": tag,
         "name": tag,
@@ -145,13 +148,13 @@ def _fetch_release_via_redirect(timeout: float, current_version: str) -> dict[st
         "published_at": "",
         "assets": [
             {
-                "name": "WoWs-Mini-Relpay-Ru-Setup-win64.exe",
-                "browser_download_url": f"{dl_base}/WoWs-Mini-Relpay-Ru-Setup-win64.exe",
+                "name": setup_name,
+                "browser_download_url": f"{dl_base}/{setup_name}",
                 "size": 0,
             },
             {
-                "name": "WoWs-Mini-Relpay-Ru-win64.zip",
-                "browser_download_url": f"{dl_base}/WoWs-Mini-Relpay-Ru-win64.zip",
+                "name": zip_name,
+                "browser_download_url": f"{dl_base}/{zip_name}",
                 "size": 0,
             },
         ],

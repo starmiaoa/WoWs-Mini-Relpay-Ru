@@ -4,9 +4,9 @@
 
 【下载与启动】
 GitHub Releases 提供三种 Windows 版本：
-- Windows 安装包（推荐）：WoWs-Mini-Relpay-Ru-Setup-win64.exe
+- Windows 安装包（推荐）：WoWs-Mini-Relpay-Ru-v<版本>-Setup-win64.exe
   双击安装即可，自动创建开始菜单与桌面快捷方式。
-- 免安装绿色便携包：WoWs-Mini-Relpay-Ru-win64.7z / WoWs-Mini-Relpay-Ru-win64.zip
+- 免安装绿色便携包：WoWs-Mini-Relpay-Ru-v<版本>-win64.7z / WoWs-Mini-Relpay-Ru-v<版本>-win64.zip
   请先将整个压缩包解压到任意文件夹（不要直接在压缩软件里双击），
   再双击运行 WoWs-Mini-Relpay-Ru.exe 打开图形界面。
 

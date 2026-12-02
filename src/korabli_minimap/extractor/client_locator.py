@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import string
 import sys
 import xml.etree.ElementTree as ET
@@ -109,6 +110,25 @@ def normalize_short_version(version_str: str) -> str:
     return cleaned
 
 
+def _probe_build_version_from_idx(idx_dir: Path, pkg_dir: Path, build: str) -> str | None:
+    """当显式指定历史 build（与 game_info.xml 不一致）时，从该 build 的 Account.def 提取真实版本号。"""
+    try:
+        from .idx_vfs import KorabliVFS
+
+        if not (idx_dir / "system_data.idx").is_file():
+            return None
+        vfs = KorabliVFS(idx_dir, pkg_dir, idx_filter=["system_data.idx"])
+        if not vfs.exists("scripts/entity_defs/Account.def"):
+            return None
+        text = vfs.read_bytes("scripts/entity_defs/Account.def").decode("utf-8", errors="ignore")
+        m = re.search(rf"<curVersion_(\d+)_(\d+)_(\d+)_{re.escape(build)}>", text)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}.{m.group(3)}.0.{build}"
+    except Exception:
+        return None
+    return None
+
+
 def locate_client(game_dir: Path | str, preferred_build: str | None = None) -> KorabliClientInfo:
     """探测俄服游戏根目录，定位当前或指定 build 的资源与 mod 路径。"""
     root = Path(game_dir)
@@ -147,10 +167,6 @@ def locate_client(game_dir: Path | str, preferred_build: str | None = None) -> K
     else:
         build = numeric_builds[0]
 
-    if not full_version:
-        full_version = f"unknown.{build}"
-    short_version = normalize_short_version(full_version)
-
     bin_dir = bin_root / build
     idx_dir = bin_dir / "idx"
     pkg_dir = root / "res_packages"
@@ -158,6 +174,13 @@ def locate_client(game_dir: Path | str, preferred_build: str | None = None) -> K
         raise FileNotFoundError(f"缺少 idx 索引目录: {idx_dir}")
     if not pkg_dir.is_dir():
         raise FileNotFoundError(f"缺少 res_packages 目录: {pkg_dir}")
+
+    if build != info_build:
+        probed = _probe_build_version_from_idx(idx_dir, pkg_dir, build)
+        full_version = probed or f"unknown.{build}"
+    elif not full_version:
+        full_version = f"unknown.{build}"
+    short_version = normalize_short_version(full_version)
 
     return KorabliClientInfo(
         game_dir=root,

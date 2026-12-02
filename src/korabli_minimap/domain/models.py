@@ -233,7 +233,9 @@ class BattleTimeline:
     ally_team_id: int
     enemy_team_id: int
     win_team: int | None
-    result_zh: str          # "胜利" | "失败" | "平局" | "战斗结束"
+    result_zh: str          # "胜利" | "失败" | "平局" | "战斗结束" | "回放结束"
     ships_meta: dict[int, ShipMeta]
     frames: list[BattleFrame]
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    battle_ended: bool = True
+    post_battle_result_zh: str | None = None

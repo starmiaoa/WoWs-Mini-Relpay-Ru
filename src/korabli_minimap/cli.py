@@ -7,6 +7,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from .config import (
     ALLOWED_RESOLUTIONS,
@@ -47,6 +48,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_cli_result(tl: Any) -> str:
+    if getattr(tl, "battle_ended", True):
+        return str(tl.result_zh)
+    post_res = getattr(tl, "post_battle_result_zh", None)
+    if post_res:
+        return f"回放结束（主视角提前退出，战后结算：{post_res}）"
+    return "回放结束（主视角提前退出，战局尚未结束）"
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     tl, _store = parse_replay(args.replay, data_dir=args.data_dir)
@@ -54,7 +64,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"[解析完成] 耗时 {dt:.2f}s")
     print(f"  回放版本 : {tl.client_version}（使用本地定义 v{tl.short_version}）")
     print(f"  战斗地图 : {tl.map_zh_name} ({tl.map_space})")
-    print(f"  模式/结果: {tl.battle_type_zh} · {tl.scenario_zh} | {tl.result_zh}")
+    print(f"  模式/结果: {tl.battle_type_zh} · {tl.scenario_zh} | {_format_cli_result(tl)}")
     print(f"  录制玩家 : {tl.player_name} | 帧数: {len(tl.frames)}")
     print("  诊断统计 :", json.dumps(tl.diagnostics, ensure_ascii=False))
     print("\n  参战舰船（中文名）：")
@@ -141,7 +151,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         f"  输出视频 : {res.video_path} ({res.width}x{res.height}, {res.total_frames} 帧 @ {res.fps}fps, "
         f"{cfg.resolved_speed_multiplier():.2g}x / {cfg.effective_battle_speed():.0f}x 战局速, {res.encoder_used})"
     )
-    print(f"  地图/模式: {tl.map_zh_name} · {tl.battle_type_zh} ({tl.result_zh})")
+    print(f"  地图/模式: {tl.map_zh_name} · {tl.battle_type_zh} ({_format_cli_result(tl)})")
     if res.keyframe_paths:
         print(f"  关键帧图 : 共导出 {len(res.keyframe_paths)} 张")
         for p in res.keyframe_paths:

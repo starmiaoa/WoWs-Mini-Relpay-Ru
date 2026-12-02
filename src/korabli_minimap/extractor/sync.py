@@ -168,24 +168,44 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
     return extracted
 
 
-def _extract_mod_fonts(loc: LocalizationBundle, fonts_dir: Path) -> list[str]:
-    """从汉化 mod 字体包提取中文字体到版本缓存目录（可选，不影响系统字体回退）。"""
+def _extract_mod_fonts(
+    loc: LocalizationBundle,
+    fonts_dir: Path,
+    vfs: KorabliVFS | None = None,
+) -> list[str]:
+    """从汉化 mod 或客户端内置 gui.idx 提取中文字体到版本缓存目录（可选，不影响系统字体回退）。"""
     saved: list[str] = []
-    if not loc.font_candidates:
-        return saved
-    fonts_dir.mkdir(parents=True, exist_ok=True)
     seen_names: set[str] = set()
-    for mod_path, inner_name in loc.font_candidates:
-        filename = Path(inner_name).name
-        if filename in seen_names:
-            continue
-        seen_names.add(filename)
-        try:
-            with zipfile.ZipFile(mod_path, "r") as zf:
-                (fonts_dir / filename).write_bytes(zf.read(inner_name))
-            saved.append(filename)
-        except OSError:
-            continue
+    if loc.font_candidates:
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        for mod_path, inner_name in loc.font_candidates:
+            filename = Path(inner_name).name
+            if filename in seen_names:
+                continue
+            seen_names.add(filename)
+            try:
+                with zipfile.ZipFile(mod_path, "r") as zf:
+                    (fonts_dir / filename).write_bytes(zf.read(inner_name))
+                saved.append(filename)
+            except OSError:
+                continue
+
+    if not saved and vfs is not None:
+        for vfs_font in (
+            "gui/fonts/SourceHanSansCN_WN_Bold.ttf",
+            "gui/fonts/SourceHanSansCN_WN_Medium.ttf",
+        ):
+            if vfs.exists(vfs_font):
+                filename = Path(vfs_font).name
+                if filename in seen_names:
+                    continue
+                fonts_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    (fonts_dir / filename).write_bytes(vfs.read_bytes(vfs_font, verify_crc=True))
+                    seen_names.add(filename)
+                    saved.append(filename)
+                except Exception:
+                    continue
     return saved
 
 
@@ -287,7 +307,7 @@ def sync_client_data(
     map_filter = {m.replace("spaces/", "").strip("/").lower() for m in map_names} if map_names else None
     map_count = _extract_maps(vfs, loc, out_dir / "maps", map_filter=map_filter)
     icon_count = _extract_official_icons(vfs, out_dir / "icons")
-    font_files = _extract_mod_fonts(loc, out_dir / "fonts")
+    font_files = _extract_mod_fonts(loc, out_dir / "fonts", vfs=vfs)
 
     zh_hits = sum(
         1 for s in ships.values()

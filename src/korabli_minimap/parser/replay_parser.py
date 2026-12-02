@@ -26,8 +26,26 @@ from .packet_map import get_packet_map
 logger = logging.getLogger(__name__)
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    """安全将值转换为 int（拒绝 bool / msgpack.ExtType / dict / list 等非数值类型）。"""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, (float, str)):
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
 def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
-    """解析俄服 0x1d (ArenaState / BattleRoster) 中的 zlib + msgpack 全员名单。"""
+    """解析俄服 0x1d (ArenaState / BattleRoster) 中的 zlib + msgpack 全员名单。
+
+    采用结构锚点自动对齐字段键位（兼容 26.11.1 的 42 键、26.12.0 新增 masteryTier 后的 43 键，
+    以及未来俄服增删字母序玩家字段时的键位偏移）。
+    """
     idx = 0
     best_list: list[Any] | None = None
     while idx < len(payload):
@@ -52,29 +70,104 @@ def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
     for raw_item in best_list:
         if not isinstance(raw_item, list):
             continue
-        kv = {int(pair[0]): pair[1] for pair in raw_item if isinstance(pair, (list, tuple)) and len(pair) == 2}
-        vehicle_id = int(kv.get(38, 0) or 0)
+        kv: dict[int, Any] = {}
+        for pair in raw_item:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and isinstance(pair[0], int):
+                kv[int(pair[0])] = pair[1]
+        if not kv:
+            continue
+
+        # 锚点 1（尾部）: shipConfigDump = msgpack.ExtType（26.11.1 为 37，26.12.0 为 38）
+        ext_key: int | None = None
+        for k, v in kv.items():
+            if isinstance(v, msgpack.ExtType):
+                ext_key = k
+                break
+        if ext_key is None:
+            for k, v in kv.items():
+                if isinstance(v, dict) and ("hull" in v or "artillery" in v):
+                    ext_key = k + 1
+                    break
+        if ext_key is None:
+            ext_key = 37
+
+        vehicle_id = _safe_int(kv.get(ext_key + 1), 0)
         if vehicle_id <= 0:
             continue
+        ship_params_id = _safe_int(kv.get(ext_key + 2), 0) or _safe_int(kv.get(ext_key + 3), 0)
+        team_id = _safe_int(kv.get(ext_key + 4), 0)
+
+        # 锚点 2（中部）: playerMode = {'playerModeType': ..., 'observedTeamId': ...}（26.11.1 为 31，26.12.0 为 32）
+        pm_key: int | None = None
+        for k, v in kv.items():
+            if isinstance(v, dict) and "playerModeType" in v:
+                pm_key = k
+                break
+        if pm_key is None:
+            pm_key = 31
+
+        max_hp = _safe_int(kv.get(pm_key - 2), 0)
+        raw_name = kv.get(pm_key - 1)
+        player_name = raw_name if isinstance(raw_name, str) else str(raw_name or "")
+        division_id = _safe_int(kv.get(pm_key + 1), 0) or _safe_int(kv.get(pm_key + 3), 0)
+
+        # 锚点 3（头部）: crewParams = {'paramsId': ..., 'learnedSkills': ...}（当前为 9）与 dogTag 统计字典（当前为 11）
+        crew_key: int | None = None
+        dogtag_key: int | None = None
+        for k, v in kv.items():
+            if isinstance(v, dict):
+                if crew_key is None and "learnedSkills" in v:
+                    crew_key = k
+                elif dogtag_key is None and ("KILLS" in v or "VICTORIES" in v):
+                    dogtag_key = k
+
+        clan_key = (crew_key - 1) if crew_key is not None else 8
+        raw_clan = kv.get(clan_key)
+        clan_tag = raw_clan if isinstance(raw_clan, str) else ""
+
+        chat_key = (dogtag_key + 4) if dogtag_key is not None else 15
+        chat_sender_id = _safe_int(kv.get(chat_key), 0) or _safe_int(kv.get(15), 0)
+
         players.append(
             {
-                "account_db_id": int(kv.get(0, 0) or 0),
-                "avatar_id": int(kv.get(3, 0) or 0),
-                "clan_tag": str(kv.get(8, "") or ""),
-                "chat_sender_id": int(kv.get(15, 0) or 0),
-                "max_hp": int(kv.get(29, 0) or 0),
-                "player_name": str(kv.get(30, "") or ""),
-                "division_id": int(kv.get(32, 0) or 0),
+                "account_db_id": _safe_int(kv.get(0), 0),
+                "avatar_id": _safe_int(kv.get(3), 0),
+                "clan_tag": clan_tag,
+                "chat_sender_id": chat_sender_id,
+                "max_hp": max_hp,
+                "player_name": player_name,
+                "division_id": division_id,
                 "vehicle_id": vehicle_id,
-                "ship_params_id": int(kv.get(39) or kv.get(40) or 0),
-                "team_id": int(kv.get(41, 0) or 0),
+                "ship_params_id": ship_params_id,
+                "team_id": team_id,
             }
         )
     return players
 
 
+def _extract_block1_battle_result(post_battle: dict[str, Any] | None) -> tuple[int, int] | None:
+    """从 Block 1 赛后数据 commonList 提取服务端权威最终结果 (winner_team_id, finish_reason)。"""
+    if not isinstance(post_battle, dict):
+        return None
+    cl = post_battle.get("commonList")
+    if not isinstance(cl, list) or len(cl) < 5:
+        return None
+    wt = cl[3]
+    fr = cl[4]
+    if (
+        isinstance(wt, int)
+        and not isinstance(wt, bool)
+        and wt in (-1, 0, 1)
+        and isinstance(fr, int)
+        and not isinstance(fr, bool)
+        and fr > 0
+    ):
+        return wt, fr
+    return None
+
+
 def _extract_block1_enrichment(post_battle: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
-    """从 Block 1 playersPublicInfo 按 account_db_id 提取补充字段（严禁把 row[37] 击杀者 ID 当成本船 vehicle_id）。"""
+    """从 Block 1 playersPublicInfo 按 account_db_id 提取补充字段（严禁把 row[37/38] 击杀者 ID 当成本船 vehicle_id）。"""
     if not post_battle:
         return {}
     ppi = post_battle.get("playersPublicInfo")
@@ -135,6 +228,9 @@ def parse_replay(
 
     # 仅按 account_db_id 准备 Block 1 补充映射，待 0x1d 权威名单到达时合并
     b1_by_db = _extract_block1_enrichment(container.post_battle)
+    b1_res = _extract_block1_battle_result(container.post_battle)
+    if b1_res is not None:
+        sm.set_post_battle_result(b1_res[0], b1_res[1])
 
     entity_types: dict[int, int] = {}
     entity_states: dict[int, dict[str, Any]] = {}
@@ -150,7 +246,8 @@ def parse_replay(
         pt = pkt.packet_type
         pl = pkt.payload
         clk = pkt.clock
-        sm.on_clock_tick(clk)
+        if pt != 0xFFFFFFFF:
+            sm.on_clock_tick(clk)
 
         if pt == pmap.base_player_create and len(pl) >= 6:
             eid, tid = struct.unpack_from("<IH", pl, 0)

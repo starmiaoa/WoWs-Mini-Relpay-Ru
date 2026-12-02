@@ -11,8 +11,8 @@ A minimap replay renderer built specifically for the Russian **Mir Korabley (Les
 ## How to Use
 
 1. Download one of the three Windows packages from [Releases](https://github.com/starmiaoa/WoWs-Mini-Relpay-Ru/releases):
-   - **Windows Installer (Recommended)**: `WoWs-Mini-Relpay-Ru-Setup-win64.exe` — effortless setup with Start Menu and Desktop shortcuts.
-   - **Portable Packages (No Install)**: `WoWs-Mini-Relpay-Ru-win64.7z` or `WoWs-Mini-Relpay-Ru-win64.zip` — **extract** the archive first, then double-click `WoWs-Mini-Relpay-Ru.exe`.
+   - **Windows Installer (Recommended)**: `WoWs-Mini-Relpay-Ru-vX.Y.Z-Setup-win64.exe` — effortless setup with Start Menu and Desktop shortcuts.
+   - **Portable Packages (No Install)**: `WoWs-Mini-Relpay-Ru-vX.Y.Z-win64.7z` or `WoWs-Mini-Relpay-Ru-vX.Y.Z-win64.zip` — **extract** the archive first, then double-click `WoWs-Mini-Relpay-Ru.exe`.
 2. On launch, it automatically detects your Live / Public Test (PT) Mir Korabley installation and lists all `.korablireplay` files in `replays/` (or click **Browse** in the top-right to pick it manually).
 3. Check the matches you want to render, or drag and drop `.korablireplay` files directly into the window.
 4. Pick a standard 16:9 resolution (`720p` / `1K 1920×1080` default / `2K` / `4K`) and frame rate (**`25fps`** default; `25` / `30` / `60` fps, decoupled from playback speed so higher FPS improves smoothness without speeding up the battle), then click **Render**.
@@ -20,6 +20,13 @@ A minimap replay renderer built specifically for the Russian **Mir Korabley (Les
 
 > On first launch, the app quietly extracts maps, official icons, and localization data from your local game folder in the background (takes a few seconds), so you won't have to wait next time.  
 > Playback speed defaults to the upstream `20×` battle speed and can be adjusted in the **Settings** tab from `0.5×` (2× slower) to `4×` (4× faster). Open **Advanced** or **Settings** at the top to toggle minimap layers, export keyframes, or switch theme/language.
+
+---
+
+## Compatibility & Highlights
+
+- **Full Mir Korabley `26.11.1` / `26.12.0` compatibility**: Uses structural-anchor `0x1D` roster parsing that is resilient to field shifts in future game patches.
+- **Accurate early-exit replay handling**: Detects when the POV player left before the battle concluded, showing a neutral **"REPLAY ENDED"** banner with the exit-time score (plus the official post-battle outcome in the subtitle if recorded in Block 1) instead of guessing Victory/Defeat from mid-battle points.
 
 ---
 
