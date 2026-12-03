@@ -151,11 +151,8 @@ class UserType(BWType):
     def __init__(self, inner_type: BWType | None = None, name: str = "USER_TYPE") -> None:
         self.name = name
         self.inner_type = inner_type
-        # BigWorld 中 USER_TYPE 统一走变长打包（除非明确映射为固定类型如 FLAT_VECTOR -> VECTOR2）
-        if inner_type is not None and inner_type.fixed_size > 0:
-            self.fixed_size = inner_type.fixed_size
-        else:
-            self.fixed_size = -1
+        # BigWorld C++ 引擎在排序 ClientMethods / Properties 时始终将 USER_TYPE 视作变长（fixed_size = -1）
+        self.fixed_size = -1
 
     def decode(self, reader: StreamReader) -> Any:
         if self.inner_type is not None:

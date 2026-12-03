@@ -84,15 +84,17 @@ EARS_ROW_H = 42
 EARS_ROW_GAP = 4
 EARS_START_Y = EARS_Y + EARS_HEADER_H + 6  # 124 (124 + 12*46 - 4 = 672, 底留 6px -> 678)
 
-# 左下主角战报 (y: 688..936, 高 248，与小地图底边精确对齐) + 左底图例 (y: 946..1068, 高 122，与聊天栏精确对齐)
+# 左下融合主角战报面板 (y: 688..1068, 宽 498 × 高 380，底边与聊天栏及伤害明细精确齐平)
 SELF_CARD_Y = 688
-SELF_CARD_H = 248
-LEGEND_Y = 946
-LEGEND_H = 122
+SELF_CARD_H = 380
 
-# 右下官方击杀播报 (y: 688..1068, 宽 498 × 高 380)
+# 右下官方击杀播报 (y: 688..936 紧凑模式 / 688..1068 完整模式) + 右底双列交火伤害明细 (y: 946..1068, 宽 498 × 高 122)
 KILL_CARD_Y = 688
-KILL_CARD_H = 380
+KILL_CARD_COMPACT_H = 248
+KILL_CARD_FULL_H = 380
+KILL_CARD_H = KILL_CARD_FULL_H
+DAMAGE_CARD_Y = 946
+DAMAGE_CARD_H = 122
 
 ROMAN_TIERS = {
     1: "I", 2: "II", 3: "III", 4: "IV", 5: "V",
@@ -184,8 +186,17 @@ class MinimapFrameRenderer:
             bold_override=self.config.bold_font_path,
         )
 
+        self._show_ribbons: bool = bool(getattr(self.config, "show_ribbons", True))
+        self._show_consumables: bool = bool(getattr(self.config, "show_consumables", True))
+        self._show_damage_log: bool = bool(getattr(self.config, "show_damage_log", True))
+        self._kill_card_h: int = KILL_CARD_COMPACT_H if self._show_damage_log else KILL_CARD_FULL_H
+
         if _shared_from is not None:
             # 零拷贝共享不可变静态底图、投影、名单与预热位图，仅隔离线程局部可变缓存
+            self._show_ribbons = _shared_from._show_ribbons
+            self._show_consumables = _shared_from._show_consumables
+            self._show_damage_log = _shared_from._show_damage_log
+            self._kill_card_h = _shared_from._kill_card_h
             self._ship_names_by_vid = _shared_from._ship_names_by_vid
             self.icons = _shared_from.icons.clone()
             self.proj = _shared_from.proj
@@ -200,6 +211,7 @@ class MinimapFrameRenderer:
             self._top_hud_bg_rgb = _shared_from._top_hud_bg_rgb
             self._chat_bg_rgb = _shared_from._chat_bg_rgb
             self._kill_bg_rgb = _shared_from._kill_bg_rgb
+            self._damage_bg_rgb = _shared_from._damage_bg_rgb
             self._self_card_base_rgb = _shared_from._self_card_base_rgb
             self._minimap_label_cache = _shared_from._minimap_label_cache
             self._ear_row_base_cache: dict[tuple[int, bool, bool, bool], Image.Image] = dict(
@@ -236,7 +248,16 @@ class MinimapFrameRenderer:
             self._enemy_ear_bg_rgb = self._base_canvas_rgb.crop((RIGHT_X, EARS_Y, RIGHT_X + RIGHT_W, EARS_Y + EARS_H))
             self._top_hud_bg_rgb = self._base_canvas_rgb.crop((CENTER_X, TOP_Y, CENTER_X + CENTER_W, TOP_Y + TOP_H))
             self._chat_bg_rgb = self._base_canvas_rgb.crop((CENTER_X, CHAT_Y, CENTER_X + CENTER_W, CHAT_Y + CHAT_H))
-            self._kill_bg_rgb = self._base_canvas_rgb.crop((RIGHT_X, KILL_CARD_Y, RIGHT_X + RIGHT_W, KILL_CARD_Y + KILL_CARD_H))
+            self._kill_bg_rgb = self._base_canvas_rgb.crop(
+                (RIGHT_X, KILL_CARD_Y, RIGHT_X + RIGHT_W, KILL_CARD_Y + self._kill_card_h)
+            )
+            self._damage_bg_rgb: Image.Image | None = (
+                self._base_canvas_rgb.crop(
+                    (RIGHT_X, DAMAGE_CARD_Y, RIGHT_X + RIGHT_W, DAMAGE_CARD_Y + DAMAGE_CARD_H)
+                )
+                if self._show_damage_log
+                else None
+            )
             self._self_card_base_rgb = self._build_self_stats_base()
 
             # 预热本局全部 24 艘舰船的小地图描边船名位图（只读，多线程零锁共享）
@@ -255,6 +276,7 @@ class MinimapFrameRenderer:
         self._canvas_has_self_key: Any = None
         self._canvas_has_chat_key: Any = None
         self._canvas_has_kill_key: Any = None
+        self._canvas_has_damage_key: Any = None
 
         # 线程局部帧间增量缓存（顺序/分块渲染时命中率 > 90%）
         self._zones_cache_key: Any = None
@@ -275,6 +297,8 @@ class MinimapFrameRenderer:
         self._chat_cache_img: Image.Image | None = None
         self._kill_cache_key: Any = None
         self._kill_cache_img: Image.Image | None = None
+        self._damage_cache_key: Any = None
+        self._damage_cache_img: Image.Image | None = None
 
     def clone_for_worker(self) -> MinimapFrameRenderer:
         """克隆供并发工作线程使用的轻量渲染器实例（共享只读静态贴图与预热位图）。"""
@@ -406,25 +430,27 @@ class MinimapFrameRenderer:
         self._draw_glass_box(glass, LEFT_X, TOP_Y, LEFT_X + LEFT_W, TOP_Y + TOP_H)
         self._draw_glass_box(glass, CENTER_X, TOP_Y, CENTER_X + CENTER_W, TOP_Y + TOP_H)
         self._draw_glass_box(glass, RIGHT_X, TOP_Y, RIGHT_X + RIGHT_W, TOP_Y + TOP_H)
-        # 左侧：我方舰队外框 + 主角战报 + 图例
+        # 左侧：我方舰队外框 + 融合主角战报面板（无静态底图例；顶部 36px 动态血条即为标题栏）
         self._draw_glass_box(glass, LEFT_X, EARS_Y, LEFT_X + LEFT_W, EARS_Y + EARS_H)
         self._draw_glass_box(glass, LEFT_X, SELF_CARD_Y, LEFT_X + LEFT_W, SELF_CARD_Y + SELF_CARD_H)
-        self._draw_glass_box(glass, LEFT_X, LEGEND_Y, LEFT_X + LEFT_W, LEGEND_Y + LEGEND_H)
         # 中央：小地图外框 + 局内聊天区
         self._draw_glass_box(glass, CENTER_X, MAP_FRAME_Y, CENTER_X + CENTER_W, MAP_FRAME_BOTTOM)
         self._draw_glass_box(glass, CENTER_X, CHAT_Y, CENTER_X + CENTER_W, CHAT_Y + CHAT_H)
-        # 右侧：敌方舰队外框 + 击杀播报
+        # 右侧：敌方舰队外框 + 击杀播报 (+ 双列交火伤害明细)
         self._draw_glass_box(glass, RIGHT_X, EARS_Y, RIGHT_X + RIGHT_W, EARS_Y + EARS_H)
-        self._draw_glass_box(glass, RIGHT_X, KILL_CARD_Y, RIGHT_X + RIGHT_W, KILL_CARD_Y + KILL_CARD_H)
+        self._draw_glass_box(glass, RIGHT_X, KILL_CARD_Y, RIGHT_X + RIGHT_W, KILL_CARD_Y + self._kill_card_h)
+        if self._show_damage_log:
+            self._draw_glass_box(glass, RIGHT_X, DAMAGE_CARD_Y, RIGHT_X + RIGHT_W, DAMAGE_CARD_Y + DAMAGE_CARD_H)
 
-        # 非团队总血条面板的标题栏分隔条（团队标题栏改为整格动态绿/红总血条，在逐帧绘制）
+        # 非动态血条标题栏的面板标题分隔条（团队标题栏与左下融合主角面板均采用整格动态血条，在逐帧绘制）
         gd = ImageDraw.Draw(glass)
-        for bx, bw, by, bh in (
-            (LEFT_X, LEFT_W, SELF_CARD_Y, 32),
+        header_specs = [
             (RIGHT_X, RIGHT_W, KILL_CARD_Y, 32),
             (CENTER_X, CENTER_W, CHAT_Y, 28),
-            (LEFT_X, LEFT_W, LEGEND_Y, 28),
-        ):
+        ]
+        if self._show_damage_log:
+            header_specs.append((RIGHT_X, RIGHT_W, DAMAGE_CARD_Y, 28))
+        for bx, bw, by, bh in header_specs:
             gd.rectangle([bx + 1, by + 1, bx + bw - 1, by + bh], fill=self.theme.glass_header)
             gd.line([(bx + 1, by + bh), (bx + bw - 1, by + bh)], fill=self.theme.hairline, width=1)
 
@@ -482,40 +508,67 @@ class MinimapFrameRenderer:
             anchor="ra",
         )
 
-        # 左下角图例面板静态绘制
-        self._draw_legend_panel(canvas, d)
-
         return canvas
 
     def _build_self_stats_base(self) -> Image.Image:
-        """预烘焙左下主角战报卡片的静态标题、标签、官方图标与分割线。"""
+        """预烘焙左下融合主角战报面板的静态分割线、标签与官方图标（顶部 1..36 为动态血条标题栏）。"""
         base = self._base_canvas_rgb.crop((LEFT_X, SELF_CARD_Y, LEFT_X + LEFT_W, SELF_CARD_Y + SELF_CARD_H))
         d = ImageDraw.Draw(base, "RGBA")
         x = 16
         inner_w = LEFT_W - 32
-        own_meta = self.timeline.ships_meta.get(self.timeline.player_vehicle_id)
-        title = (
-            self._t("hud_self_title_ship", ship=self._ship_name(own_meta))
-            if own_meta
-            else self._t("hud_self_title")
-        )
-        d.text(
-            (x, 16),
-            _truncate_text(d, title, self.fonts.get(15, bold=True), inner_w),
-            font=self.fonts.get(15, bold=True),
-            fill=self.theme.text_primary,
-            anchor="lm",
-        )
 
-        static_rows = [
+        if self._show_consumables and self._show_ribbons:
+            # 默认全开模式：紧凑 2×2 战绩网格 (y: 42..114) + 消耗品栏 (y: 126..206) + 勋带区 (y: 218..374)
+            d.line([(249, 44), (249, 112)], fill=self.theme.hairline, width=1)
+            d.line([(16, 78), (482, 78)], fill=self.theme.hairline, width=1)
+            d.line([(16, 120), (482, 120)], fill=self.theme.hairline, width=1)
+            d.line([(16, 212), (482, 212)], fill=self.theme.hairline, width=1)
+
+            grid_icons = (
+                (16, 60, "caused", 16),
+                (258, 60, "blocked", 15),
+                (16, 96, "assisted", 15),
+                (258, 96, "frag", 15),
+            )
+            for cell_x0, cy, icon_kind, ic_sz in grid_icons:
+                ic = (
+                    self.icons.get_frag_icon(0, height=ic_sz)
+                    if icon_kind == "frag"
+                    else self.icons.get_damage_counter_icon(icon_kind, size=ic_sz)
+                )
+                if ic is not None:
+                    ix = cell_x0 + max(0, (18 - ic.width) // 2)
+                    _blit_rgba(base, ic, ix, round(cy - ic.height / 2))
+            return base
+
+        # 其余 3 种开关组合均采用清晰的 4 行纵向战绩区
+        if (not self._show_consumables) and self._show_ribbons:
+            row_cys = (60, 96, 130, 164)
+            row_dividers = (78, 113, 147)
+            section_divider_y: int | None = 188
+            lbl_sz_0, lbl_sz_rest = 16, 14
+            ic_sz_0, ic_sz_rest = 18, 16
+        elif self._show_consumables and (not self._show_ribbons):
+            row_cys = (62, 102, 140, 178)
+            row_dividers = (82, 121, 159)
+            section_divider_y = 206
+            lbl_sz_0, lbl_sz_rest = 17, 14
+            ic_sz_0, ic_sz_rest = 20, 17
+        else:
+            row_cys = (84, 148, 206, 264)
+            row_dividers = (116, 177, 235)
+            section_divider_y = None
+            lbl_sz_0, lbl_sz_rest = 18, 15
+            ic_sz_0, ic_sz_rest = 20, 18
+
+        static_rows = (
             (self._t("hud_dmg_caused"), "caused"),
             (self._t("hud_dmg_potential"), "blocked"),
             (self._t("hud_dmg_spotting"), "assisted"),
             (self._t("hud_kills"), "frag"),
-        ]
-        cy = 108
-        for idx, (label, icon_kind) in enumerate(static_rows):
-            lbl_font = self.fonts.get(17 if idx == 0 else 14, bold=(idx == 0))
+        )
+        for idx, ((label, icon_kind), cy) in enumerate(zip(static_rows, row_cys)):
+            lbl_font = self.fonts.get(lbl_sz_0 if idx == 0 else lbl_sz_rest, bold=(idx == 0))
             d.text(
                 (x, cy),
                 label,
@@ -525,20 +578,22 @@ class MinimapFrameRenderer:
             )
             lb = d.textbbox((x, cy), label, font=lbl_font, anchor="lm")
             ic = (
-                self.icons.get_frag_icon(0, height=17)
+                self.icons.get_frag_icon(0, height=ic_sz_rest)
                 if icon_kind == "frag"
-                else self.icons.get_damage_counter_icon(icon_kind, size=20 if idx == 0 else 17)
+                else self.icons.get_damage_counter_icon(icon_kind, size=ic_sz_0 if idx == 0 else ic_sz_rest)
             )
             if ic is not None:
                 _blit_rgba(base, ic, lb[2] + 10, round(cy - ic.height / 2))
-            if idx < len(static_rows) - 1:
-                d.line([(x, cy + 19), (x + inner_w, cy + 19)], fill=self.theme.hairline, width=1)
-            cy += 38 if idx == 0 else 34
+            if idx < len(row_dividers):
+                d.line([(x, row_dividers[idx]), (x + inner_w, row_dividers[idx])], fill=self.theme.hairline, width=1)
+
+        if section_divider_y is not None:
+            d.line([(x, section_divider_y), (x + inner_w, section_divider_y)], fill=self.theme.hairline, width=1)
 
         return base
 
     def _prewarm_minimap_labels(self) -> None:
-        """预渲染本局所有舰船在点/灭点描边中文船名位图，消除每帧 FreeType 重复光栅化。"""
+        """预渲染本局所有舰船在点/灭点纯文字中文船名位图（无黑色描边），消除每帧 FreeType 重复光栅化。"""
         dummy = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
         spotted_font = self.fonts.get(12, bold=True)
         unspot_font = self.fonts.get(12, bold=False)
@@ -549,19 +604,17 @@ class MinimapFrameRenderer:
                 font = spotted_font if is_spotted else unspot_font
                 if is_spotted:
                     txt_col = self._relation_color(meta.relation)
-                    stroke_col = self.theme.text_stroke
                 else:
                     txt_col = (
                         self.theme.unspotted_enemy_text
                         if meta.relation == RELATION_ENEMY
                         else self.theme.unspotted_ally_text
                     )
-                    stroke_col = (4, 6, 9, 225)
 
-                tb = dummy.textbbox((0, 0), label, font=font, stroke_width=2)
+                tb = dummy.textbbox((0, 0), label, font=font)
                 tw = max(1, tb[2] - tb[0])
                 th = max(1, tb[3] - tb[1])
-                pad = 2
+                pad = 1
                 sprite = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
                 sd = ImageDraw.Draw(sprite)
                 sd.text(
@@ -569,11 +622,8 @@ class MinimapFrameRenderer:
                     label,
                     font=font,
                     fill=txt_col,
-                    stroke_width=2,
-                    stroke_fill=stroke_col,
                 )
-                # 当绘制在 (lx, ly) 时，sprite 左上角偏移量为 (tb[0] - pad, -pad)
-                self._minimap_label_cache[(vid, is_spotted)] = (sprite, tw, th, tb[0] - pad, -pad)
+                self._minimap_label_cache[(vid, is_spotted)] = (sprite, tw, th, -pad, -pad)
 
     def _prewarm_ear_rows_and_icons(self) -> None:
         """预热常用舰种图标与侧边栏静态基础行贴图，减少并发工作线程冷启动开销。"""
@@ -605,51 +655,6 @@ class MinimapFrameRenderer:
                     self.theme.dead_icon,
                     20,
                 )
-
-    def _draw_legend_panel(self, canvas: Image.Image, d: ImageDraw.ImageDraw) -> None:
-        x = LEFT_X + 16
-        y = LEGEND_Y
-        d.text((x, y + 14), self._t("hud_legend_title"), font=self.fonts.get(14, bold=True), fill=self.theme.text_secondary, anchor="lm")
-
-        font = self.fonts.get(14, bold=False)
-        lbl_unsp = self._t("hud_legend_unspotted")
-        lbl_smoke = self._t("hud_legend_smoke")
-        lbl_spot = self._t("hud_legend_spotted")
-
-        # 第一行：灭点 + 烟雾区 + 被点亮
-        r1y = y + 54
-        cur_x = x
-        unsp_ic = self.icons.get_minimap_ship_icon("Cruiser", self.theme.unspotted_enemy_icon, 0.0, state="unspotted", height=18)
-        canvas.alpha_composite(unsp_ic, (cur_x, r1y - 9))
-        cur_x += unsp_ic.width + 8
-        d.text((cur_x, r1y), lbl_unsp, font=font, fill=self.theme.text_primary, anchor="lm")
-        tb = d.textbbox((cur_x, r1y), lbl_unsp, font=font, anchor="lm")
-        cur_x = tb[2] + 24
-
-        d.ellipse([cur_x, r1y - 7, cur_x + 14, r1y + 7], fill=self.theme.smoke_fill, outline=self.theme.smoke_outline, width=1)
-        cur_x += 22
-        d.text((cur_x, r1y), lbl_smoke, font=font, fill=self.theme.text_primary, anchor="lm")
-        tb = d.textbbox((cur_x, r1y), lbl_smoke, font=font, anchor="lm")
-        cur_x = tb[2] + 24
-
-        d.ellipse([cur_x - 3, r1y - 6, cur_x + 9, r1y + 6], fill=self.theme.spot_lamp_glow)
-        d.ellipse([cur_x, r1y - 3, cur_x + 6, r1y + 3], fill=self.theme.spot_lamp_on)
-        cur_x += 15
-        d.text((cur_x, r1y), lbl_spot, font=font, fill=self.theme.text_primary, anchor="lm")
-
-        # 第二行：血条三色阈值清晰标示 (100-70 绿 / 70-30 黄 / 30-0 红)
-        r2y = y + 92
-        cur_x = x
-        for col, lbl in (
-            (self.theme.hp_green, "100-70%"),
-            (self.theme.hp_yellow, "70-30%"),
-            (self.theme.hp_red, "30-0%"),
-        ):
-            d.rectangle([cur_x, r2y - 5, cur_x + 26, r2y + 5], fill=col)
-            cur_x += 34
-            d.text((cur_x, r2y), lbl, font=font, fill=self.theme.text_secondary, anchor="lm")
-            tb = d.textbbox((cur_x, r2y), lbl, font=font, anchor="lm")
-            cur_x = tb[2] + 28
 
     # =========================================================================
     # 主逐帧渲染入口（全 RGB + 持久画布就地增量更新，零全屏拷贝与转换）
@@ -688,11 +693,13 @@ class MinimapFrameRenderer:
         self._draw_tactical_ears(canvas, frame, self.ally_roster, x=LEFT_X, w=LEFT_W, is_ally=True)
         self._draw_tactical_ears(canvas, frame, self.enemy_roster, x=RIGHT_X, w=RIGHT_W, is_ally=False)
 
-        # 4. 左下主角战报 + 中下局内聊天 + 右下官方击杀播报（脏检查：无变化时直接跳过贴图）
+        # 4. 左下融合主角战报 + 中下局内聊天 + 右下官方击杀播报 (+ 右底双列交火伤害明细，脏检查跳过无变化贴图)
         self._draw_self_stats_widget(canvas, frame)
         if self.config.show_chat:
             self._draw_chat_panel(canvas, frame)
         self._draw_kill_feed(canvas, frame)
+        if self._show_damage_log:
+            self._draw_damage_log_panel(canvas, frame)
 
         return canvas
 
@@ -839,22 +846,34 @@ class MinimapFrameRenderer:
         minimap.paste(smoke_rgba, (bx0, by0), smoke_rgba)
 
     def _draw_consumable_rings(self, minimap: Image.Image, frame: BattleFrame) -> None:
-        rings: list[tuple[float, float, float, tuple[int, int, int, int]]] = []
+        rings: list[tuple[float, float, float, tuple[int, int, int, int], int]] = []
         for ship in frame.ships.values():
-            if not ship.is_alive or not ship.active_consumables:
+            if not ship.is_alive or not ship.has_been_spotted or not ship.active_consumables:
                 continue
             px, py = self.proj.world_to_pixel(ship.x, ship.z)
             for c in ship.active_consumables:
-                if c.radius_bw <= 0:
+                if c.consumable_type not in ("sonar", "rls") or c.radius_bw <= 0:
                     continue
                 r = self.proj.radius_bw_to_pixel(c.radius_bw)
-                col = self.theme.radar_ring if c.consumable_type == "rls" else self.theme.hydro_ring
-                rings.append((px, py, r, col))
+                if r < 3.0 or not (-r <= px <= MINIMAP_SIZE + r and -r <= py <= MINIMAP_SIZE + r):
+                    continue
+                if c.consumable_type == "rls":
+                    col = self.theme.radar_ring
+                    fill_alpha = 18
+                else:
+                    col = self.theme.hydro_ring
+                    fill_alpha = 16
+                rings.append((px, py, r, col, fill_alpha))
         if not rings:
             return
         d = ImageDraw.Draw(minimap, "RGBA")
-        for px, py, r, col in rings:
-            d.ellipse([px - r, py - r, px + r, py + r], outline=col, width=2)
+        for px, py, r, col, fill_alpha in rings:
+            d.ellipse(
+                [px - r, py - r, px + r, py + r],
+                fill=(col[0], col[1], col[2], fill_alpha),
+                outline=(col[0], col[1], col[2], min(col[3], 185)),
+                width=2,
+            )
 
     def _draw_dead_ships(self, minimap: Image.Image, frame: BattleFrame) -> None:
         ships_meta = self.timeline.ships_meta
@@ -914,28 +933,24 @@ class MinimapFrameRenderer:
         label = self._ship_name(meta)
         if is_spotted:
             txt_col = self._relation_color(meta.relation)
-            stroke_col = self.theme.text_stroke
         else:
             txt_col = (
                 self.theme.unspotted_enemy_text
                 if meta.relation == RELATION_ENEMY
                 else self.theme.unspotted_ally_text
             )
-            stroke_col = (4, 6, 9, 225)
 
         dummy = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
-        tb = dummy.textbbox((0, 0), label, font=font, stroke_width=2)
+        tb = dummy.textbbox((0, 0), label, font=font)
         tw = max(1, tb[2] - tb[0])
         th = max(1, tb[3] - tb[1])
-        pad = 2
+        pad = 1
         sprite = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
         ImageDraw.Draw(sprite).text(
             (-tb[0] + pad, -tb[1] + pad),
             label,
             font=font,
             fill=txt_col,
-            stroke_width=2,
-            stroke_fill=stroke_col,
         )
         res = (sprite, tw, th, -pad, -pad)
         self._minimap_label_cache[key] = res
@@ -1536,8 +1551,238 @@ class MinimapFrameRenderer:
         canvas.paste(ear_panel, (x, EARS_Y))
 
     # =========================================================================
-    # 左下主角战报（静态底图预烘焙 + 增量缓存）
+    # 左下融合主角战报面板（顶部动态整格 HP 血条 + 战绩 + 消耗品 + 勋带，增量缓存）
     # =========================================================================
+
+    def _draw_consumables_bar(
+        self,
+        panel: Image.Image,
+        d: ImageDraw.ImageDraw,
+        slots: tuple[Any, ...],
+        y0: int,
+        y1: int,
+        hp: int,
+        veil_y0: int,
+        veil_y1: int,
+    ) -> None:
+        """在融合主角面板的 [16..482, y0..y1] 区域居中绘制主角消耗品槽位栏。"""
+        bar_h = y1 - y0
+        if not slots:
+            d.text(
+                (LEFT_W // 2, (y0 + y1) // 2),
+                self._t("hud_consumables_empty"),
+                font=self.fonts.get(13, bold=False),
+                fill=self.theme.text_muted,
+                anchor="mm",
+            )
+            return
+
+        hotkeys = ("R", "T", "Y", "U", "I", "O", "P", "H")
+        n = len(slots)
+        if n <= 5:
+            tile, gap = 64, 12
+        elif n == 6:
+            tile, gap = 62, 10
+        elif n <= 8:
+            gap = 6
+            tile = max(46, (466 - (n - 1) * gap) // n)
+        else:
+            gap = 4
+            tile = max(36, (466 - (n - 1) * gap) // n)
+
+        total_w = n * tile + (n - 1) * gap
+        start_x = 16 + (466 - total_w) // 2
+        ty0 = y0 + (bar_h - tile) // 2
+        ty1 = ty0 + tile
+        ic_sz = max(30, tile - 14)
+
+        hk_font = self.fonts.get(11, bold=True)
+        chg_font = self.fonts.get(11, bold=True)
+        cd_font = self.fonts.get(13 if tile >= 52 else 11, bold=True)
+
+        for idx, slot in enumerate(slots):
+            tx0 = start_x + idx * (tile + gap)
+            tx1 = tx0 + tile
+            is_active = slot.state == 1
+            is_cooldown = slot.state in (2, 4)
+            is_empty = slot.state == 3
+
+            # 槽位底框 + 激活态淡翠绿柔光底色
+            d.rectangle([tx0, ty0, tx1, ty1], fill=(14, 18, 24, 215))
+            if is_active:
+                d.rectangle([tx0 + 1, ty0 + 1, tx1 - 1, ty1 - 1], fill=(20, 96, 80, 90))
+
+            # 居中绘制官方消耗品图标
+            ic = self.icons.get_consumable_icon(
+                slot.icon_key,
+                slot.consumable_type,
+                size=ic_sz,
+                empty=is_empty,
+            )
+            _blit_rgba(panel, ic, tx0 + (tile - ic_sz) // 2, ty0 + (tile - ic_sz) // 2)
+
+            # 冷却 / 准备态双层充能幕布（自底向上回充）
+            prog = 0.0
+            if is_cooldown:
+                if slot.total_duration > 0:
+                    prog = 1.0 - max(0.0, min(1.0, slot.time_left / slot.total_duration))
+                split_y = max(ty0 + 1, min(ty1 - 1, round(ty1 - 1 - (tile - 2) * prog)))
+                if split_y > ty0 + 1:
+                    d.rectangle([tx0 + 1, ty0 + 1, tx1 - 1, split_y], fill=(8, 10, 14, 155))
+                if split_y < ty1 - 1:
+                    d.rectangle([tx0 + 1, split_y, tx1 - 1, ty1 - 1], fill=(8, 10, 14, 72))
+
+            # 底部 4px 进度条（激活态翠绿消耗，冷却态暖金回充）
+            if is_active or is_cooldown:
+                p_x0, p_x1 = tx0 + 2, tx1 - 2
+                p_y0, p_y1 = ty1 - 5, ty1 - 2
+                d.rectangle([p_x0, p_y0, p_x1, p_y1], fill=(8, 12, 16, 200))
+                p_span = max(0, p_x1 - p_x0)
+                if is_active:
+                    rem_ratio = (
+                        max(0.0, min(1.0, slot.time_left / slot.total_duration))
+                        if slot.total_duration > 0
+                        else 1.0
+                    )
+                    pw = round(p_span * rem_ratio)
+                    if pw > 0:
+                        d.rectangle([p_x0, p_y0, p_x0 + pw, p_y1], fill=(94, 218, 187, 255))
+                else:
+                    pw = round(p_span * prog)
+                    if pw > 0:
+                        d.rectangle([p_x0, p_y0, p_x0 + pw, p_y1], fill=self.theme.accent_gold)
+
+            # 槽位状态边框
+            if is_active:
+                d.rectangle([tx0, ty0, tx1, ty1], outline=(94, 218, 187, 240), width=2)
+            elif is_cooldown:
+                d.rectangle([tx0, ty0, tx1, ty1], outline=(218, 168, 72, 195), width=1)
+            elif is_empty:
+                d.rectangle([tx0, ty0, tx1, ty1], outline=(255, 255, 255, 24), width=1)
+            else:
+                d.rectangle([tx0, ty0, tx1, ty1], outline=(255, 255, 255, 62), width=1)
+
+            # 左上角热键角标
+            hk_txt = hotkeys[idx] if idx < len(hotkeys) else str(idx + 1)
+            d.rectangle([tx0 + 2, ty0 + 2, tx0 + 16, ty0 + 16], fill=(10, 12, 16, 200))
+            d.text((tx0 + 9, ty0 + 9), hk_txt, font=hk_font, fill=(185, 200, 216, 230), anchor="mm")
+
+            # 右上角剩余次数角标
+            if slot.num_uses_left < 0:
+                chg_txt = "∞"
+                chg_col = (180, 225, 215, 235)
+            elif slot.num_uses_left > 0:
+                chg_txt = str(slot.num_uses_left)
+                chg_col = (242, 246, 250, 255)
+            else:
+                chg_txt = "0"
+                chg_col = (242, 87, 85, 195)
+            cb = d.textbbox((0, 0), chg_txt, font=chg_font)
+            pill_w = max(14, (cb[2] - cb[0]) + 6)
+            d.rectangle([tx1 - pill_w - 2, ty0 + 2, tx1 - 2, ty0 + 16], fill=(10, 12, 16, 205))
+            d.text((tx1 - 2 - pill_w // 2, ty0 + 9), chg_txt, font=chg_font, fill=chg_col, anchor="mm")
+
+            # 中下部暗底倒计时数字
+            if (is_active or is_cooldown) and slot.time_left > 0.05:
+                if is_active and slot.time_left < 10.0:
+                    cd_txt = f"{slot.time_left:.1f}s"
+                else:
+                    sec = max(1, int(math.ceil(slot.time_left)))
+                    cd_txt = f"{sec // 60}:{sec % 60:02d}" if sec >= 100 else f"{sec}s"
+                cd_cy = ty0 + round(tile * 0.58)
+                d.rectangle([tx0 + 3, cd_cy - 9, tx1 - 3, cd_cy + 9], fill=(8, 10, 14, 195))
+                cd_col = (94, 218, 187, 255) if is_active else (245, 248, 252, 255)
+                d.text(((tx0 + tx1) // 2, cd_cy), cd_txt, font=cd_font, fill=cd_col, anchor="mm")
+
+        # 主角沉没时柔和压暗消耗品区域
+        if hp <= 0:
+            d.rectangle([16, veil_y0, 482, veil_y1], fill=(8, 10, 14, 115))
+
+    def _draw_ribbons_section(
+        self,
+        panel: Image.Image,
+        d: ImageDraw.ImageDraw,
+        ribbons: tuple[Any, ...],
+        hdr_y: int,
+        grid_y0: int,
+        empty_cy: int,
+    ) -> None:
+        """在融合主角面板底部绘制连贯的 3 行作战勋带区（6/7/8 列自适应，最多 24 枚）。"""
+        total_cnt = sum(r.count for r in ribbons)
+        d.text(
+            (16, hdr_y),
+            self._t("hud_ribbons_title", n=total_cnt),
+            font=self.fonts.get(13, bold=True),
+            fill=self.theme.text_secondary,
+            anchor="lm",
+        )
+
+        if not ribbons:
+            d.text(
+                (LEFT_W // 2, empty_cy),
+                self._t("hud_ribbons_empty"),
+                font=self.fonts.get(13, bold=False),
+                fill=self.theme.text_muted,
+                anchor="mm",
+            )
+            return
+
+        n = len(ribbons)
+        if n <= 18:
+            cols, gap_x, cell_w, icon_max_w, icon_max_h = 6, 5, 73, 69, 28
+        elif n <= 21:
+            cols, gap_x, cell_w, icon_max_w, icon_max_h = 7, 4, 63, 59, 24
+        else:
+            cols, gap_x, cell_w, icon_max_w, icon_max_h = 8, 3, 55, 51, 22
+
+        cell_h = 38
+        gap_y = 6
+        grid_w = cols * cell_w + (cols - 1) * gap_x
+        grid_x0 = 16 + max(0, (466 - grid_w) // 2)
+        cnt_font = self.fonts.get(12, bold=True)
+
+        for idx, r in enumerate(ribbons[: cols * 3]):
+            row, col = divmod(idx, cols)
+            cx0 = grid_x0 + col * (cell_w + gap_x)
+            cy0 = grid_y0 + row * (cell_h + gap_y)
+            cx1 = cx0 + cell_w
+            cy1 = cy0 + cell_h
+
+            d.rectangle(
+                [cx0, cy0, cx1, cy1],
+                fill=(14, 18, 24, 165),
+                outline=(255, 255, 255, 26),
+                width=1,
+            )
+
+            ic = self.icons.get_ribbon_icon(r.main_name, max_w=icon_max_w, max_h=icon_max_h)
+            ix = cx0 + (cell_w - ic.width) // 2
+            iy = cy0 + max(2, (cell_h - ic.height) // 2 - 1)
+            _blit_rgba(panel, ic, ix, iy)
+
+            cnt_txt = str(r.count)
+            tb = d.textbbox((0, 0), cnt_txt, font=cnt_font)
+            tw = tb[2] - tb[0]
+            th = tb[3] - tb[1]
+            pw = max(16, tw + 8)
+            ph = max(14, th + 4)
+            px1 = cx1 - 2
+            py1 = cy1 - 2
+            px0 = px1 - pw
+            py0 = py1 - ph
+            d.rectangle(
+                [px0, py0, px1, py1],
+                fill=(8, 10, 14, 220),
+                outline=(255, 255, 255, 40),
+                width=1,
+            )
+            d.text(
+                ((px0 + px1) // 2, (py0 + py1) // 2),
+                cnt_txt,
+                font=cnt_font,
+                fill=(248, 250, 252, 255),
+                anchor="mm",
+            )
 
     def _draw_self_stats_widget(self, canvas: Image.Image, frame: BattleFrame) -> None:
         own_meta = self.timeline.ships_meta.get(self.timeline.player_vehicle_id)
@@ -1548,7 +1793,51 @@ class MinimapFrameRenderer:
         heal_lim = own_st.healable_hp if (own_st and own_st.is_alive) else 0
         ss = frame.self_stats
 
-        skey = (hp, max_hp, heal_lim, ss.enemy_damage, ss.potential_damage, ss.spotting_damage, ss.kills)
+        if self._show_consumables:
+            slots = getattr(frame, "self_consumables", ())
+            cons_sig: Any = tuple(
+                (
+                    c.consumable_type_id,
+                    c.icon_key,
+                    c.state,
+                    c.num_uses_left,
+                    (
+                        round(c.time_left * 2)
+                        if (c.state == 1 and c.time_left < 10.0)
+                        else (int(math.ceil(c.time_left)) if c.state in (1, 2, 4) else 0)
+                    ),
+                    (
+                        int(round((c.time_left / c.total_duration) * 32))
+                        if (c.state in (1, 2, 4) and c.total_duration > 0)
+                        else 0
+                    ),
+                )
+                for c in slots
+            )
+        else:
+            slots = ()
+            cons_sig = None
+
+        if self._show_ribbons:
+            ribbons = getattr(frame, "self_ribbons", ())
+            ribbons_sig: Any = tuple((r.ribbon_id, r.count) for r in ribbons)
+        else:
+            ribbons = ()
+            ribbons_sig = None
+
+        skey: Any = (
+            hp,
+            max_hp,
+            heal_lim,
+            hp > 0,
+            ss.enemy_damage,
+            ss.potential_damage,
+            ss.spotting_damage,
+            ss.kills,
+            cons_sig,
+            ribbons_sig,
+        )
+
         if skey == self._canvas_has_self_key:
             return
         if skey == self._self_cache_key and self._self_cache_img is not None:
@@ -1557,43 +1846,133 @@ class MinimapFrameRenderer:
             return
 
         panel = self._self_card_base_rgb.copy()
-        d = ImageDraw.Draw(panel, "RGBA")
-        x = 16
-        inner_w = LEFT_W - 32
 
+        # Part 3A: 顶部整格动态 HP 血条标题栏 (local y: 1..36，视觉语言与上方团队总血条一致)
         ratio = max(0.0, min(1.0, hp / max_hp))
         heal_ratio = max(ratio, min(1.0, heal_lim / max_hp)) if heal_lim > hp else ratio
 
-        hp_col = self.hp_threshold_color(ratio) if hp > 0 else self.theme.dead_text
-        hp_cur_txt = _fmt_num(hp) if hp > 0 else self._t("hud_sunk")
-        hp_max_txt = f" / {_fmt_num(max_hp)}"
-        f14 = self.fonts.get(14, bold=False)
-        max_b = d.textbbox((0, 0), hp_max_txt, font=f14)
-        max_w = max_b[2] - max_b[0]
-        d.text((x + inner_w, 48), hp_max_txt, font=f14, fill=self.theme.text_secondary, anchor="rm")
-        d.text((x + inner_w - max_w, 47), hp_cur_txt, font=self.fonts.get(16, bold=True), fill=hp_col, anchor="rm")
-        d.text((x, 48), self._t("hud_hp_pct", pct=int(round(ratio * 100))), font=f14, fill=self.theme.text_secondary, anchor="lm")
+        hdr = Image.new("RGBA", (LEFT_W, 37), (0, 0, 0, 0))
+        rd = ImageDraw.Draw(hdr)
+        hdr_x0, hdr_y0 = 1, 1
+        hdr_x1, hdr_y1 = LEFT_W - 1, 36
+        hdr_span = hdr_x1 - hdr_x0  # 496
 
-        # 大号纯扁平连续三色矩形血条（严禁剪影；100-70 绿 / 70-30 黄 / 30-0 红）
-        bx0, bx1 = x, x + inner_w
-        by0, by1 = 63, 79
-        d.rectangle([bx0, by0, bx1, by1], fill=self.theme.hp_track, outline=self.theme.hp_border, width=1)
-        bar_span = bx1 - bx0 - 2
+        rd.rectangle([hdr_x0, hdr_y0, hdr_x1, hdr_y1], fill=self.theme.team_hp_track)
         if heal_ratio > ratio:
-            hw = round(bar_span * heal_ratio)
-            d.rectangle([bx0 + 1, by0 + 1, bx0 + 1 + hw, by1 - 1], fill=self.theme.hp_healable)
+            heal_w = min(hdr_span, round(hdr_span * heal_ratio))
+            if heal_w > 0:
+                rd.rectangle([hdr_x0, hdr_y0, hdr_x0 + heal_w, hdr_y1], fill=self.theme.hp_healable)
         if ratio > 0:
-            fw = max(2, round(bar_span * ratio))
-            d.rectangle([bx0 + 1, by0 + 1, bx0 + 1 + fw, by1 - 1], fill=hp_col)
+            if ratio >= 0.70:
+                bar_fill = self.theme.team_hp_ally_fill
+                bar_edge_hi = (128, 236, 200, 225)
+            elif ratio >= 0.30:
+                bar_fill = (168, 128, 32, 215)
+                bar_edge_hi = (255, 224, 120, 230)
+            else:
+                bar_fill = self.theme.team_hp_enemy_fill
+                bar_edge_hi = (252, 128, 126, 225)
+            fill_w = min(hdr_span, max(2, round(hdr_span * ratio)))
+            rd.rectangle([hdr_x0, hdr_y0, hdr_x0 + fill_w, hdr_y1], fill=bar_fill)
+            if 0 < fill_w < hdr_span:
+                rd.line([(hdr_x0 + fill_w, hdr_y0), (hdr_x0 + fill_w, hdr_y1)], fill=bar_edge_hi, width=2)
+        rd.line([(hdr_x0, hdr_y1), (hdr_x1, hdr_y1)], fill=self.theme.hairline, width=1)
+        panel.paste(hdr, (0, 0), hdr)
 
-        val_rows = (
-            (_fmt_num(ss.enemy_damage), 24, self.theme.text_primary, 108),
-            (_fmt_num(ss.potential_damage), 18, self.theme.text_primary, 146),
-            (_fmt_num(ss.spotting_damage), 18, self.theme.text_primary, 180),
-            (str(ss.kills), 19, self.theme.division_color, 214),
+        d = ImageDraw.Draw(panel, "RGBA")
+        hdr_cy = 18
+        txt_stroke = (6, 8, 12, 205)
+
+        if hp > 0:
+            hp_txt = f"{_fmt_num(hp)} / {_fmt_num(max_hp)} ({int(round(ratio * 100))}%)"
+            hp_font = self.fonts.get(15, bold=True)
+            hp_fill = self.theme.text_primary
+        else:
+            hp_txt = f"{self._t('hud_sunk')} · 0 / {_fmt_num(max_hp)}"
+            hp_font = self.fonts.get(14, bold=True)
+            hp_fill = self.theme.dead_text
+
+        d.text(
+            (LEFT_W - 14, hdr_cy),
+            hp_txt,
+            font=hp_font,
+            fill=hp_fill,
+            anchor="rm",
+            stroke_width=1,
+            stroke_fill=txt_stroke,
         )
-        for val_str, val_sz, val_col, cy in val_rows:
-            d.text((x + inner_w, cy), val_str, font=self.fonts.get(val_sz, bold=True), fill=val_col, anchor="rm")
+        hp_b = d.textbbox((0, 0), hp_txt, font=hp_font, stroke_width=1)
+        hp_w = hp_b[2] - hp_b[0]
+
+        ship_title = self._ship_name(own_meta) if own_meta else self._t("hud_unknown_ship")
+        title_font = self.fonts.get(16, bold=True)
+        max_title_w = max(80, LEFT_W - 28 - hp_w - 14)
+        d.text(
+            (14, hdr_cy),
+            _truncate_text(d, ship_title, title_font, max_title_w),
+            font=title_font,
+            fill=self.theme.text_primary,
+            anchor="lm",
+            stroke_width=1,
+            stroke_fill=txt_stroke,
+        )
+
+        # Part 3B: 主体区（4 种开关组合无缝适配）
+        x = 16
+        inner_w = LEFT_W - 32
+
+        if self._show_consumables and self._show_ribbons:
+            # 1. 紧凑 2×2 战绩网格 (y: 42..114)
+            lbl_font = self.fonts.get(13, bold=False)
+            stat_cells = (
+                (16, 240, 60, self._t("hud_dmg_caused"), _fmt_num(ss.enemy_damage), 18, self.theme.text_primary, self.theme.text_primary),
+                (258, 482, 60, self._t("hud_dmg_potential"), _fmt_num(ss.potential_damage), 16, self.theme.text_primary, self.theme.text_secondary),
+                (16, 240, 96, self._t("hud_dmg_spotting"), _fmt_num(ss.spotting_damage), 16, self.theme.text_primary, self.theme.text_secondary),
+                (258, 482, 96, self._t("hud_kills"), str(ss.kills), 17, self.theme.division_color, self.theme.text_secondary),
+            )
+            for cell_x0, cell_x1, cy, label, val_str, val_sz, val_col, lbl_col in stat_cells:
+                val_font = self.fonts.get(val_sz, bold=True)
+                vb = d.textbbox((0, 0), val_str, font=val_font)
+                vw = vb[2] - vb[0]
+                d.text((cell_x1, cy), val_str, font=val_font, fill=val_col, anchor="rm")
+                lbl_x = cell_x0 + 22
+                max_lbl_w = max(36, (cell_x1 - vw - 8) - lbl_x)
+                d.text((lbl_x, cy), _truncate_text(d, label, lbl_font, max_lbl_w), font=lbl_font, fill=lbl_col, anchor="lm")
+
+            # 2. 主角消耗品栏 (y: 126..206)
+            self._draw_consumables_bar(panel, d, slots, y0=126, y1=206, hp=hp, veil_y0=124, veil_y1=208)
+
+            # 3. 作战勋带区 (y: 218..374)
+            self._draw_ribbons_section(panel, d, ribbons, hdr_y=228, grid_y0=244, empty_cy=304)
+        elif (not self._show_consumables) and self._show_ribbons:
+            val_rows = (
+                (_fmt_num(ss.enemy_damage), 22, self.theme.text_primary, 60),
+                (_fmt_num(ss.potential_damage), 18, self.theme.text_primary, 96),
+                (_fmt_num(ss.spotting_damage), 18, self.theme.text_primary, 130),
+                (str(ss.kills), 19, self.theme.division_color, 164),
+            )
+            for val_str, val_sz, val_col, cy in val_rows:
+                d.text((x + inner_w, cy), val_str, font=self.fonts.get(val_sz, bold=True), fill=val_col, anchor="rm")
+            self._draw_ribbons_section(panel, d, ribbons, hdr_y=204, grid_y0=222, empty_cy=288)
+        elif self._show_consumables and (not self._show_ribbons):
+            val_rows = (
+                (_fmt_num(ss.enemy_damage), 24, self.theme.text_primary, 62),
+                (_fmt_num(ss.potential_damage), 18, self.theme.text_primary, 102),
+                (_fmt_num(ss.spotting_damage), 18, self.theme.text_primary, 140),
+                (str(ss.kills), 19, self.theme.division_color, 178),
+            )
+            for val_str, val_sz, val_col, cy in val_rows:
+                d.text((x + inner_w, cy), val_str, font=self.fonts.get(val_sz, bold=True), fill=val_col, anchor="rm")
+            self._draw_consumables_bar(panel, d, slots, y0=236, y1=350, hp=hp, veil_y0=236, veil_y1=350)
+        else:
+            val_rows = (
+                (_fmt_num(ss.enemy_damage), 26, self.theme.text_primary, 84),
+                (_fmt_num(ss.potential_damage), 20, self.theme.text_primary, 148),
+                (_fmt_num(ss.spotting_damage), 20, self.theme.text_primary, 206),
+                (str(ss.kills), 21, self.theme.division_color, 264),
+            )
+            for val_str, val_sz, val_col, cy in val_rows:
+                d.text((x + inner_w, cy), val_str, font=self.fonts.get(val_sz, bold=True), fill=val_col, anchor="rm")
 
         self._self_cache_key = skey
         self._self_cache_img = panel
@@ -1693,7 +2072,8 @@ class MinimapFrameRenderer:
     # =========================================================================
 
     def _draw_kill_feed(self, canvas: Image.Image, frame: BattleFrame) -> None:
-        recent = frame.kills[-12:]
+        max_rows = 7 if self._show_damage_log else 12
+        recent = frame.kills[-max_rows:]
         kkey = (
             len(frame.kills),
             tuple((ev.killer_vehicle_id, ev.victim_vehicle_id, ev.death_type_id) for ev in recent),
@@ -1713,7 +2093,7 @@ class MinimapFrameRenderer:
 
         if not recent:
             d.text(
-                (RIGHT_W // 2, KILL_CARD_H // 2),
+                (RIGHT_W // 2, (32 + self._kill_card_h) // 2),
                 self._t("hud_killfeed_empty"),
                 font=self.fonts.get(14, bold=False),
                 fill=self.theme.text_muted,
@@ -1762,3 +2142,137 @@ class MinimapFrameRenderer:
         self._kill_cache_img = panel
         canvas.paste(panel, (RIGHT_X, KILL_CARD_Y))
         self._canvas_has_kill_key = kkey
+
+    # =========================================================================
+    # 右底双列交火伤害明细（造成伤害 / 承受伤害，内容变化时才重绘）
+    # =========================================================================
+
+    def _draw_damage_log_panel(self, canvas: Image.Image, frame: BattleFrame) -> None:
+        if self._damage_bg_rgb is None:
+            return
+        dealt = getattr(frame, "self_damage_dealt", ())
+        taken = getattr(frame, "self_damage_taken", ())
+        total_dealt = sum(e.damage for e in dealt)
+        total_taken = sum(e.damage for e in taken)
+
+        dkey = (
+            len(dealt),
+            tuple((e.vehicle_id, e.damage) for e in dealt[:4]),
+            total_dealt,
+            len(taken),
+            tuple((e.vehicle_id, e.damage) for e in taken[:4]),
+            total_taken,
+        )
+        if dkey == self._canvas_has_damage_key:
+            return
+        if dkey == self._damage_cache_key and self._damage_cache_img is not None:
+            canvas.paste(self._damage_cache_img, (RIGHT_X, DAMAGE_CARD_Y))
+            self._canvas_has_damage_key = dkey
+            return
+
+        panel = self._damage_bg_rgb.copy()
+        d = ImageDraw.Draw(panel, "RGBA")
+
+        # 贯通整卡的中央垂直分隔线 (x=249, y=1..121)
+        d.line([(249, 1), (249, DAMAGE_CARD_H - 1)], fill=self.theme.hairline, width=1)
+
+        # 双栏 28px 顶栏 (cy=14)
+        hdr_font = self.fonts.get(13, bold=True)
+
+        # 左栏标题：造成伤害 (N)
+        d.rectangle([12, 11, 18, 17], fill=self.theme.ally_color)
+        dealt_tot_str = _fmt_num(total_dealt)
+        d.text((241, 14), dealt_tot_str, font=hdr_font, fill=self.theme.ally_color, anchor="rm")
+        dt_b = d.textbbox((0, 0), dealt_tot_str, font=hdr_font)
+        dt_w = dt_b[2] - dt_b[0]
+        dealt_hdr_lbl = (
+            f"{self._t('hud_dmglog_dealt')} ({len(dealt)})"
+            if len(dealt) > 0
+            else self._t("hud_dmglog_dealt")
+        )
+        d.text(
+            (24, 14),
+            _truncate_text(d, dealt_hdr_lbl, hdr_font, max(40, (241 - dt_w - 8) - 24)),
+            font=hdr_font,
+            fill=self.theme.text_secondary,
+            anchor="lm",
+        )
+
+        # 右栏标题：承受伤害 (N)
+        d.rectangle([257, 11, 263, 17], fill=self.theme.enemy_color)
+        taken_tot_str = _fmt_num(total_taken)
+        d.text((486, 14), taken_tot_str, font=hdr_font, fill=self.theme.enemy_color, anchor="rm")
+        tt_b = d.textbbox((0, 0), taken_tot_str, font=hdr_font)
+        tt_w = tt_b[2] - tt_b[0]
+        taken_hdr_lbl = (
+            f"{self._t('hud_dmglog_taken')} ({len(taken)})"
+            if len(taken) > 0
+            else self._t("hud_dmglog_taken")
+        )
+        d.text(
+            (269, 14),
+            _truncate_text(d, taken_hdr_lbl, hdr_font, max(40, (486 - tt_w - 8) - 269)),
+            font=hdr_font,
+            fill=self.theme.text_secondary,
+            anchor="lm",
+        )
+
+        # 双列前 4 艘战舰明细行 (cy = 40, 62, 84, 106, 行高 18px)
+        row_cys = (40, 62, 84, 106)
+        row_font = self.fonts.get(13, bold=True)
+        empty_font = self.fonts.get(12, bold=False)
+        ships_meta = self.timeline.ships_meta
+
+        col_specs = (
+            (dealt, 10, 242, 126, (94, 218, 187, 36), (94, 218, 187, 185)),
+            (taken, 256, 488, 372, (242, 87, 85, 38), (242, 87, 85, 190)),
+        )
+        for entries, col_x0, col_x1, empty_cx, bar_fill, accent_fill in col_specs:
+            if not entries:
+                d.text(
+                    (empty_cx, 74),
+                    self._t("hud_dmglog_empty"),
+                    font=empty_font,
+                    fill=self.theme.text_muted,
+                    anchor="mm",
+                )
+                continue
+
+            top_entries = entries[:4]
+            max_dmg = max(1, max(e.damage for e in top_entries))
+            col_w = col_x1 - col_x0
+
+            for idx, entry in enumerate(top_entries):
+                cy = row_cys[idx]
+                ratio = max(0.0, min(1.0, entry.damage / max_dmg))
+                bar_w = max(4, round(col_w * ratio))
+
+                # 等比柔光底条 + 2px 左侧语义色竖条
+                d.rectangle([col_x0, cy - 9, col_x0 + bar_w, cy + 9], fill=bar_fill)
+                d.rectangle([col_x0, cy - 9, col_x0 + 2, cy + 9], fill=accent_fill)
+
+                meta = ships_meta.get(entry.vehicle_id)
+                ic_col = self._relation_color(meta.relation) if meta is not None else self.theme.enemy_color
+                species = meta.species if meta is not None else "Cruiser"
+                cls_ic = self.icons.get_hud_class_icon(species, ic_col, size=16, flip_left=False)
+                _blit_rgba(panel, cls_ic, col_x0 + 6, round(cy - cls_ic.height / 2))
+
+                val_str = _fmt_num(entry.damage)
+                vb = d.textbbox((0, 0), val_str, font=row_font)
+                vw = vb[2] - vb[0]
+                d.text((col_x1 - 4, cy), val_str, font=row_font, fill=(244, 248, 252, 255), anchor="rm")
+
+                name_x = col_x0 + 26
+                max_name_w = max(36, (col_x1 - 4 - vw - 6) - name_x)
+                d.text(
+                    (name_x, cy),
+                    _truncate_text(d, self._ship_name(meta), row_font, max_name_w),
+                    font=row_font,
+                    fill=(234, 240, 246, 250),
+                    anchor="lm",
+                )
+
+        self._damage_cache_key = dkey
+        self._damage_cache_img = panel
+        canvas.paste(panel, (RIGHT_X, DAMAGE_CARD_Y))
+        self._canvas_has_damage_key = dkey

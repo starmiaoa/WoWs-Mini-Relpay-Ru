@@ -72,6 +72,14 @@ def _attr(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _as_dict(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "__dict__"):
+        return obj.__dict__
+    return {}
+
+
 def _extract_ship_max_hp_and_range(ship_obj: Any) -> tuple[int, float]:
     """尝试从船只组件中估算默认船体血量与主炮最大射程（米）。"""
     max_hp = 0
@@ -180,17 +188,8 @@ def classify_aircraft_minimap_icon(entry: Any, params: dict[str, Any]) -> tuple[
     return f"{prefix}{base}{ammo_post}{postfix}", is_consumable, is_airsupport
 
 
-def extract_game_params_catalogs(
-    vfs: KorabliVFS,
-    loc: LocalizationBundle,
-) -> tuple[
-    str,
-    dict[str, dict[str, Any]],
-    dict[str, dict[str, Any]],
-    dict[str, dict[str, Any]],
-    dict[str, dict[str, Any]],
-]:
-    """从 VFS 读取 GameParams，提取 ships / projectiles / consumables / aircrafts 四个版本化字典。"""
+def load_game_params(vfs: KorabliVFS) -> tuple[str, dict[str, Any]]:
+    """从 VFS 定位并反序列化 GameParams，返回 `(gp_path, params_dict)`。"""
     gp_path = None
     for cand in GAMEPARAMS_CANDIDATES:
         if vfs.exists(cand):
@@ -202,7 +201,172 @@ def extract_game_params_catalogs(
     raw = vfs.read_bytes(gp_path, verify_crc=True)
     is_py2 = "py2" in gp_path.lower()
     params = _decode_game_params_raw(raw, is_py2=is_py2)
+    return gp_path, params
 
+
+def _extract_scalar_or_species_coeff(val: Any) -> float | dict[str, float] | None:
+    """将 GameParams 修饰器中的标量或按舰种字典归一化为 float（一致时）或 dict[str, float]。"""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    d = _as_dict(val)
+    if not d:
+        return None
+    cleaned: dict[str, float] = {}
+    for k, v in d.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            cleaned[k] = float(v)
+    if not cleaned:
+        return None
+    uniq = set(cleaned.values())
+    if len(uniq) == 1:
+        return next(iter(uniq))
+    return cleaned
+
+
+def _slot_sort_key(slot_name: str) -> tuple[int, str]:
+    suffix = slot_name[len("AbilitySlot") :]
+    return (int(suffix) if suffix.isdigit() else 999, slot_name)
+
+
+def extract_consumable_extras(
+    params: dict[str, Any],
+) -> tuple[dict[str, list[list[list[str]]]], dict[str, dict[str, Any]]]:
+    """从已解码的 GameParams 字典提取舰船消耗品槽位映射与信号旗/升级品消耗品修饰器。
+
+    返回:
+    - `ship_abilities`: `{str(ship_id): [[[ability_internal_name, variant_name], ...], ...]}`
+    - `modifiers`: `{str(item_id): {"internal_name": ..., "type": ..., ...}}`（仅包含实际影响消耗品的条目）
+    """
+    known_ctypes: set[str] = set()
+    for internal_name, entry in params.items():
+        if not isinstance(internal_name, str) or entry is None:
+            continue
+        tinfo = _attr(entry, "typeinfo")
+        if tinfo is None or _attr(tinfo, "type", "") != "Ability":
+            continue
+        for k, v in _as_dict(entry).items():
+            if k in {"id", "index", "name", "typeinfo"} or v is None:
+                continue
+            ctype = _attr(v, "consumableType", "")
+            if ctype:
+                known_ctypes.add(str(ctype))
+
+    ship_abilities: dict[str, list[list[list[str]]]] = {}
+    modifiers: dict[str, dict[str, Any]] = {}
+
+    for internal_name, entry in params.items():
+        if not isinstance(internal_name, str) or entry is None:
+            continue
+        tinfo = _attr(entry, "typeinfo")
+        if tinfo is None:
+            continue
+        gp_type = str(_attr(tinfo, "type", "") or "")
+        obj_id = _attr(entry, "id")
+        if obj_id is None:
+            continue
+
+        if gp_type == "Ship":
+            sa = _attr(entry, "ShipAbilities")
+            if sa is None:
+                continue
+            sa_dict = _as_dict(sa)
+            slot_keys = sorted(
+                (k for k in sa_dict if isinstance(k, str) and k.startswith("AbilitySlot")),
+                key=_slot_sort_key,
+            )
+            if not slot_keys:
+                continue
+            slots: list[list[list[str]]] = []
+            for sk in slot_keys:
+                raw_abils = _attr(sa_dict[sk], "abils") or ()
+                slot_pairs: list[list[str]] = []
+                for pair in raw_abils:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        slot_pairs.append([str(pair[0]), str(pair[1])])
+                slots.append(slot_pairs)
+            ship_abilities[str(obj_id)] = slots
+
+        elif gp_type in ("Exterior", "Modernization"):
+            mods_dict = _as_dict(_attr(entry, "modifiers"))
+            if not mods_dict:
+                continue
+
+            item_mod: dict[str, Any] = {}
+            reload_by_type: dict[str, float] = {}
+            work_by_type: dict[str, float] = {}
+            work_bonus_by_type: dict[str, float] = {}
+            add_by_type: dict[str, int] = {}
+
+            for mk, mv in mods_dict.items():
+                if not isinstance(mk, str) or mv is None:
+                    continue
+                low = mk.lower()
+
+                if low in ("consumablereloadtime", "consumablesreloadtime"):
+                    val = _extract_scalar_or_species_coeff(mv)
+                    if val is not None:
+                        item_mod["reload_coeff"] = val
+                elif low in ("consumableworktime", "consumablesworktime"):
+                    val = _extract_scalar_or_species_coeff(mv)
+                    if isinstance(val, float):
+                        item_mod["work_coeff"] = val
+                elif low in ("planeconsumablereloadtime", "planeconsumablesreloadtime"):
+                    val = _extract_scalar_or_species_coeff(mv)
+                    if isinstance(val, float):
+                        item_mod["plane_reload_coeff"] = val
+                elif low in ("planeconsumableworktime", "planeconsumablesworktime"):
+                    val = _extract_scalar_or_species_coeff(mv)
+                    if isinstance(val, float):
+                        item_mod["plane_work_coeff"] = val
+                elif low == "additionalconsumables" and isinstance(mv, (int, float)):
+                    item_mod["additional_consumables"] = int(mv)
+                elif low == "planeadditionalconsumables" and isinstance(mv, (int, float)):
+                    item_mod["plane_additional_consumables"] = int(mv)
+                else:
+                    # 精确匹配 <consumableType>ReloadCoeff / WorkTimeCoeff / WorkTimeBonus / AdditionalConsumables
+                    for suf, target_map, caster in (
+                        ("ReloadCoeff", reload_by_type, float),
+                        ("WorkTimeCoeff", work_by_type, float),
+                        ("WorkTimeBonus", work_bonus_by_type, float),
+                        ("AdditionalConsumables", add_by_type, int),
+                    ):
+                        if mk.endswith(suf):
+                            prefix = mk[: -len(suf)]
+                            if prefix in known_ctypes:
+                                val = _extract_scalar_or_species_coeff(mv)
+                                if isinstance(val, float):
+                                    target_map[prefix] = caster(val)
+                            break
+
+            if reload_by_type:
+                item_mod["reload_coeff_by_type"] = reload_by_type
+            if work_by_type:
+                item_mod["work_coeff_by_type"] = work_by_type
+            if work_bonus_by_type:
+                item_mod["work_bonus_by_type"] = work_bonus_by_type
+            if add_by_type:
+                item_mod["additional_by_type"] = add_by_type
+
+            if item_mod:
+                modifiers[str(obj_id)] = {
+                    "internal_name": internal_name,
+                    "type": gp_type,
+                    **item_mod,
+                }
+
+    return ship_abilities, modifiers
+
+
+def extract_game_params_from_dict(
+    params: dict[str, Any],
+    loc: LocalizationBundle,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    """从已反序列化的 GameParams 字典提取 ships / projectiles / consumables / aircrafts 四个版本化字典。"""
     ships: dict[str, dict[str, Any]] = {}
     projectiles: dict[str, dict[str, Any]] = {}
     consumables: dict[str, dict[str, Any]] = {}
@@ -272,8 +436,8 @@ def extract_game_params_catalogs(
             }
 
         elif gp_type == "Ability":
-            # 遍历所有子变体（默认/金币/特殊）抓取探测半径（BigWorld 单位）和持续时间
-            d = entry.__dict__ if hasattr(entry, "__dict__") else (entry if isinstance(entry, dict) else {})
+            # 遍历所有子变体（默认/金币/特殊）抓取探测半径、冷却、持续时间与图标信息
+            d = _as_dict(entry)
             variants: dict[str, dict[str, Any]] = {}
             for k, v in d.items():
                 if k in {"id", "index", "name", "typeinfo"} or v is None:
@@ -281,9 +445,18 @@ def extract_game_params_catalogs(
                 ctype = _attr(v, "consumableType", "")
                 if not ctype:
                     continue
+                raw_num = _attr(v, "numConsumables", None)
+                num_cons = int(raw_num) if raw_num is not None else -1
                 variants[k] = {
                     "consumable_type": str(ctype),
                     "work_time": float(_attr(v, "workTime", 0.0) or 0.0),
+                    "reload_time": float(_attr(v, "reloadTime", 0.0) or 0.0),
+                    "preparation_time": float(_attr(v, "preparationTime", 0.0) or 0.0),
+                    "num_consumables": num_cons,
+                    "is_auto": bool(_attr(v, "isAutoConsumable", False)),
+                    "icon_key": str(_attr(v, "iconIDs", "") or internal_name),
+                    "title_key": str(_attr(v, "titleIDs", "") or internal_name),
+                    "group": str(_attr(v, "group", "") or ""),
                     "dist_ship_bw": float(_attr(v, "distShip", 0.0) or 0.0),
                     "dist_torpedo_bw": float(_attr(v, "distTorpedo", 0.0) or 0.0),
                     "radius_bw": float(_attr(v, "radius", 0.0) or 0.0),
@@ -298,4 +471,20 @@ def extract_game_params_catalogs(
                     "variants": variants,
                 }
 
+    return ships, projectiles, consumables, aircrafts
+
+
+def extract_game_params_catalogs(
+    vfs: KorabliVFS,
+    loc: LocalizationBundle,
+) -> tuple[
+    str,
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    """从 VFS 读取 GameParams，提取 ships / projectiles / consumables / aircrafts 四个版本化字典。"""
+    gp_path, params = load_game_params(vfs)
+    ships, projectiles, consumables, aircrafts = extract_game_params_from_dict(params, loc)
     return gp_path, ships, projectiles, consumables, aircrafts

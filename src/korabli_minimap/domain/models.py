@@ -36,6 +36,7 @@ class ShipMeta:
     main_battery_range_m: float = 20000.0
     division_id: int = 0
     chat_sender_id: int = 0
+    equipped_params_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,6 +191,37 @@ class SelfBattleStats:
 
 
 @dataclass(frozen=True)
+class RibbonCount:
+    """主角单类主勋带累计计数。"""
+
+    ribbon_id: int
+    main_name: str
+    count: int
+
+
+@dataclass(frozen=True)
+class ConsumableSlotState:
+    """主角单个消耗品槽位在当前帧的实时状态快照。"""
+
+    consumable_type_id: int
+    consumable_type: str
+    icon_key: str
+    state: int            # 0=READY, 1=AT_WORK, 2=RELOAD, 3=NO_AMMO, 4=PREPARATION
+    num_uses_left: int    # -1=unlimited, 0=empty, >0=charges
+    is_enabled: bool
+    time_left: float      # remaining seconds in AT_WORK / RELOAD / PREPARATION (0.0 otherwise)
+    total_duration: float # total duration of current timed state for progress bar (0.0 otherwise)
+
+
+@dataclass(frozen=True)
+class ShipDamageEntry:
+    """主角对单艘战舰的累计造成伤害或来自单艘战舰的累计承受伤害。"""
+
+    vehicle_id: int
+    damage: int  # rounded integer HP (>= 1)
+
+
+@dataclass(frozen=True)
 class BattleFrame:
     """时间轴单帧完整不可变状态快照（渲染器唯一输入）。"""
 
@@ -211,6 +243,10 @@ class BattleFrame:
     chat_messages: tuple[ChatMessage, ...] = ()
     self_stats: SelfBattleStats = field(default_factory=SelfBattleStats)
     fighter_wards: tuple[FighterWardState, ...] = ()
+    self_ribbons: tuple[RibbonCount, ...] = ()
+    self_consumables: tuple[ConsumableSlotState, ...] = ()
+    self_damage_dealt: tuple[ShipDamageEntry, ...] = ()   # sorted descending by damage
+    self_damage_taken: tuple[ShipDamageEntry, ...] = ()   # sorted descending by damage
 
 
 @dataclass

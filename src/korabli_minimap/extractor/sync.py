@@ -12,7 +12,11 @@ from typing import Any
 
 from ..config import DEFAULT_DATA_DIR
 from .client_locator import KorabliClientInfo, locate_client
-from .game_params import extract_game_params_catalogs
+from .game_params import (
+    extract_consumable_extras,
+    extract_game_params_from_dict,
+    load_game_params,
+)
 from .idx_vfs import KorabliVFS
 from .localization import LocalizationBundle, extract_game_localization_dict, load_localization
 
@@ -141,8 +145,176 @@ def _extract_maps(
     return extracted
 
 
+# battle.xml CONSUMABLE_TYPES 枚举名到 GameParams consumableType 规范字符串映射
+_CONSUMABLE_ENUM_TO_GP_TYPE: dict[str, str] = {
+    "CONSUMABLE_CRASH_CREW": "crashCrew",
+    "CONSUMABLE_SCOUT": "scout",
+    "CONSUMABLE_AIR_DEFENSE_DISP": "airDefenseDisp",
+    "CONSUMABLE_SPEED_BOOSTER": "speedBoosters",
+    "CONSUMABLE_TA_BOOSTER": "torpedoBoosters",
+    "CONSUMABLE_MB_BOOSTER": "artilleryBoosters",
+    "CONSUMABLE_HANGAR_BOOSTER": "hangarBoosters",
+    "CONSUMABLE_SMOKE_GENERATOR": "smokeGenerator",
+    "CONSUMABLE_UNUSED": "unused",
+    "CONSUMABLE_REGEN_CREW": "regenCrew",
+    "CONSUMABLE_FIGHTER": "fighter",
+    "CONSUMABLE_SONAR": "sonar",
+    "CONSUMABLE_TA_RELOADER": "torpedoReloader",
+    "CONSUMABLE_RLS": "rls",
+    "CONSUMABLE_INVULNERABLE": "invulnerable",
+    "CONSUMABLE_HEAL_FORSAGE": "healForsage",
+    "CONSUMABLE_CALL_FIGHTERS": "callFighters",
+    "CONSUMABLE_REGENERATE_HEALTH": "regenerateHealth",
+    "CONSUMABLE_SUBMARINE_OXYGEN_REGEN": "submarineOxygenRegen",
+    "CONSUMABLE_SUBMARINE_WAVEGUN_BOOST": "submarineWavegunBoost",
+    "CONSUMABLE_SUBMARINE_FOURTH_STATE": "submarineFourthState",
+    "CONSUMABLE_DEPTH_CHARGES": "depthCharges",
+    "CONSUMABLE_BUFFS_SHIFT": "buffsShift",
+    "CONSUMABLE_CIRCLE_WAVE": "circleWave",
+    "CONSUMABLE_GO_DEEP": "goDeep",
+    "CONSUMABLE_WEAPON_RELOAD_BOOSTER": "weaponReloadBooster",
+    "CONSUMABLE_HYDROPHONE": "hydrophone",
+    "CONSUMABLE_FAST_RUDDERS": "fastRudders",
+    "CONSUMABLE_ENERGY_FREEZE": "subsEnergyFreeze",
+    "CONSUMABLE_GROUP_AURA_BUFF": "groupAuraBuff",
+    "CONSUMABLE_AFFECTED_BUFF_AURA": "affectedBuffAura",
+    "CONSUMABLE_INVISIBILITY_EXTRA_BUFF": "invisibilityExtraBuffConsumable",
+    "CONSUMABLE_SUBMARINE_LOCATOR": "submarineLocator",
+    "CONSUMABLE_PLANE_SMOKE_GENERATOR": "planeSmokeGenerator",
+    "CONSUMABLE_VAMPIRE_DAMAGE": "vampireDamage",
+    "SHIELD": "shield",
+    "CONSUMABLE_SUPPORT_BUOY": "supportBuoy",
+    "MASS_HEAL": "massHeal",
+    "CONSUMABLE_TELEPORT_TO_DROP": "teleportToDrop",
+    "CONSUMABLE_ANY": "any",
+    "CONSUMABLE_ALL": "all",
+}
+
+
+def _enum_const_to_consumable_type(const_name: str) -> str:
+    """将 battle.xml 的 CONSUMABLE_TYPES 常量名转换为 GameParams consumableType 规范名。"""
+    key = const_name.strip().upper()
+    if key in _CONSUMABLE_ENUM_TO_GP_TYPE:
+        return _CONSUMABLE_ENUM_TO_GP_TYPE[key]
+    trimmed = key[len("CONSUMABLE_") :] if key.startswith("CONSUMABLE_") else key
+    parts = [p.lower() for p in trimmed.split("_") if p]
+    if not parts:
+        return key.lower()
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
+
+
+def _parse_consumable_types_xml(vfs: KorabliVFS) -> tuple[dict[str, str], dict[str, str]]:
+    """从 gui/data/constants/battle.xml 提取 CONSUMABLE_TYPES 映射与原始常量名。"""
+    xml_path = "gui/data/constants/battle.xml"
+    if not vfs.exists(xml_path):
+        return {}, {}
+    root = ET.fromstring(vfs.read_bytes(xml_path, verify_crc=True))
+    consumable_types: dict[str, str] = {}
+    raw_names: dict[str, str] = {}
+    for enum_el in root.findall("enum"):
+        if enum_el.attrib.get("name") != "CONSUMABLE_TYPES":
+            continue
+        for const_el in enum_el.findall("const"):
+            cname = (const_el.attrib.get("name") or "").strip()
+            cval = (const_el.attrib.get("value") or "").strip()
+            if not cname or not cval:
+                continue
+            try:
+                int_id = int(cval)
+            except ValueError:
+                continue
+            sid = str(int_id)
+            consumable_types[sid] = _enum_const_to_consumable_type(cname)
+            raw_names[sid] = cname
+        break
+    return consumable_types, raw_names
+
+
+def _parse_ribbon_classification_xml(vfs: KorabliVFS) -> dict[str, Any]:
+    """从 gui/data/constants/ribbon_classification.xml 提取主勋带、子勋带及归并映射。"""
+    xml_path = "gui/data/constants/ribbon_classification.xml"
+    if not vfs.exists(xml_path):
+        return {"main_ribbons": {}, "sub_to_main": {}, "sub_names": {}}
+
+    root = ET.fromstring(vfs.read_bytes(xml_path, verify_crc=True))
+    main_enum = None
+    sub_enum = None
+    for enum_el in root.findall("enum"):
+        ename = enum_el.attrib.get("name")
+        if ename == "RIBBON_TYPE":
+            main_enum = enum_el
+        elif ename == "SUBRIBBON_TYPE":
+            sub_enum = enum_el
+
+    main_ribbons: dict[str, str] = {}
+    main_name_to_id: dict[str, int] = {}
+    if main_enum is not None:
+        main_key_to_id: dict[str, int] = {}
+        for const_el in main_enum.findall("const"):
+            cname = (const_el.attrib.get("name") or "").strip()
+            cval = (const_el.attrib.get("value") or "").strip()
+            if cname and cval:
+                try:
+                    main_key_to_id[cname] = int(cval)
+                except ValueError:
+                    continue
+        main_key_to_name: dict[str, str] = {}
+        for nested in main_enum.findall("enum"):
+            if nested.attrib.get("name") == "NAMES":
+                for const_el in nested.findall("const"):
+                    cname = (const_el.attrib.get("name") or "").strip()
+                    cval = (const_el.attrib.get("value") or "").strip()
+                    if cname and cval:
+                        main_key_to_name[cname] = cval
+                break
+        for key, mid in sorted(main_key_to_id.items(), key=lambda item: item[1]):
+            mname = main_key_to_name.get(key, f"RIBBON_{key}")
+            main_ribbons[str(mid)] = mname
+            main_name_to_id[mname] = mid
+
+    sub_names: dict[str, str] = {}
+    sub_to_main: dict[str, int] = {}
+    if sub_enum is not None:
+        sub_key_to_id: dict[str, int] = {}
+        for const_el in sub_enum.findall("const"):
+            cname = (const_el.attrib.get("name") or "").strip()
+            cval = (const_el.attrib.get("value") or "").strip()
+            if cname and cval:
+                try:
+                    sub_key_to_id[cname] = int(cval)
+                except ValueError:
+                    continue
+        sub_key_to_name: dict[str, str] = {}
+        for nested in sub_enum.findall("enum"):
+            if nested.attrib.get("name") == "NAMES":
+                for const_el in nested.findall("const"):
+                    cname = (const_el.attrib.get("name") or "").strip()
+                    cval = (const_el.attrib.get("value") or "").strip()
+                    if cname and cval:
+                        sub_key_to_name[cname] = cval
+                break
+        for key, sid in sorted(sub_key_to_id.items(), key=lambda item: item[1]):
+            sub_names[str(sid)] = sub_key_to_name.get(key, f"RIBBON_{key}")
+        for rng_el in sub_enum.findall("range"):
+            rname = (rng_el.attrib.get("name") or "").strip()
+            mid = main_name_to_id.get(rname)
+            if mid is None:
+                continue
+            raw_vals = rng_el.attrib.get("values") or ""
+            for tok in raw_vals.split(","):
+                t = tok.strip()
+                if t and t in sub_key_to_id:
+                    sub_to_main[str(sub_key_to_id[t])] = mid
+
+    return {
+        "main_ribbons": main_ribbons,
+        "sub_to_main": sub_to_main,
+        "sub_names": sub_names,
+    }
+
+
 def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
-    """从俄服 gui.idx 提取官方原版小地图舰种、侧边栏舰种、占点、飞机、击杀及战绩图标。"""
+    """从俄服 gui.idx 提取官方原版小地图舰种、侧边栏舰种、占点、飞机、击杀、勋带与消耗品图标。"""
     prefix_map = (
         ("gui/battle_hud/markers/minimap/ship/ship_default_svg/", "minimap_ship", (".svg",)),
         ("gui/battle_hud/markers/minimap/ship/ship_self_svg/", "minimap_self", (".svg",)),
@@ -153,6 +325,7 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
         ("gui/battle_hud/markers/minimap/plane_svg/", "plane", (".svg",)),
         ("gui/battle_hud/icon_frag/", "frag", (".png",)),
         ("gui/battle_hud/damage_widget/", "damage_widget", (".png",)),
+        ("gui/ribbons/subribbons/", "subribbons", (".png",)),
     )
     extracted = 0
     for prefix, subdir, exts in prefix_map:
@@ -165,6 +338,29 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
             filename = Path(entry.path).name
             (out_sub / filename).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
             extracted += 1
+
+    # 主勋带：仅提取 gui/ribbons/ 直接子级 PNG，排除嵌套 subribbons/
+    ribbons_prefix = "gui/ribbons/"
+    ribbons_out = icons_dir / "ribbons"
+    ribbons_out.mkdir(parents=True, exist_ok=True)
+    for entry in vfs.list_prefix(ribbons_prefix):
+        rel = entry.path[len(ribbons_prefix) :]
+        if "/" in rel or not rel.lower().endswith(".png"):
+            continue
+        (ribbons_out / rel).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
+        extracted += 1
+
+    # 官方消耗品高清图标：仅提取 consumable_*_0.png（120x120 HiDPI，含可用与 _empty）
+    cons_prefix = "gui/consumables_dds_scale/"
+    cons_out = icons_dir / "consumables"
+    cons_out.mkdir(parents=True, exist_ok=True)
+    for entry in vfs.list_prefix(cons_prefix):
+        filename = Path(entry.path).name
+        if not (filename.startswith("consumable_") and filename.endswith("_0.png")):
+            continue
+        (cons_out / filename).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
+        extracted += 1
+
     return extracted
 
 
@@ -289,7 +485,11 @@ def sync_client_data(
     vfs = KorabliVFS(client.idx_dir, client.pkg_dir, idx_filter=idx_names)
 
     entity_def_count = _extract_entity_defs(vfs, out_dir / "entity_defs")
-    gp_path, ships, projectiles, consumables, aircrafts = extract_game_params_catalogs(vfs, loc)
+    gp_path, gp_params = load_game_params(vfs)
+    ships, projectiles, consumables, aircrafts = extract_game_params_from_dict(gp_params, loc)
+    ship_abilities, consumable_modifiers = extract_consumable_extras(gp_params)
+    consumable_types, consumable_type_raw_names = _parse_consumable_types_xml(vfs)
+    ribbons_catalog = _parse_ribbon_classification_xml(vfs)
 
     (out_dir / "ships.json").write_text(
         json.dumps(ships, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -302,6 +502,17 @@ def sync_client_data(
     )
     (out_dir / "aircrafts.json").write_text(
         json.dumps(aircrafts, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    consumable_catalog = {
+        "consumable_types": consumable_types,
+        "consumable_type_raw_names": consumable_type_raw_names,
+        "ribbons": ribbons_catalog,
+        "ship_abilities": ship_abilities,
+        "modifiers": consumable_modifiers,
+    }
+    (out_dir / "consumable_catalog.json").write_text(
+        json.dumps(consumable_catalog, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
     )
 
     map_filter = {m.replace("spaces/", "").strip("/").lower() for m in map_names} if map_names else None
@@ -331,6 +542,11 @@ def sync_client_data(
         "aircraft_count": len(aircrafts),
         "map_count": map_count,
         "icon_count": icon_count,
+        "ribbons_catalog": True,
+        "consumables_catalog": True,
+        "main_ribbon_count": len(ribbons_catalog.get("main_ribbons", {})),
+        "sub_ribbon_count": len(ribbons_catalog.get("sub_to_main", {})),
+        "consumable_modifier_count": len(consumable_modifiers),
         "font_files": font_files,
         "i18n_sources": [asdict(s) for s in loc.sources],
     }

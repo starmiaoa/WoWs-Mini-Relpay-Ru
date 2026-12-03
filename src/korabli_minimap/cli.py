@@ -57,6 +57,37 @@ def _format_cli_result(tl: Any) -> str:
     return "回放结束（主视角提前退出，战局尚未结束）"
 
 
+def _summarize_damage_entries(entries: Any) -> tuple[int, int]:
+    """安全汇总交火伤害明细条目，返回 (涉及舰船数, 合计伤害)。"""
+    if not entries:
+        return (0, 0)
+    items = entries.values() if isinstance(entries, dict) else entries
+    count = 0
+    total = 0
+    for entry in items:
+        count += 1
+        if isinstance(entry, (int, float)):
+            total += int(round(entry))
+            continue
+        dmg_val = None
+        for attr in ("damage", "total_damage", "dmg", "amount", "value"):
+            val = getattr(entry, attr, None)
+            if isinstance(val, (int, float)):
+                dmg_val = val
+                break
+        if dmg_val is None and isinstance(entry, dict):
+            for key in ("damage", "total_damage", "dmg", "amount", "value"):
+                val = entry.get(key)
+                if isinstance(val, (int, float)):
+                    dmg_val = val
+                    break
+        if dmg_val is None and isinstance(entry, (tuple, list)) and len(entry) >= 2 and isinstance(entry[1], (int, float)):
+            dmg_val = entry[1]
+        if dmg_val is not None:
+            total += int(round(dmg_val))
+    return (count, total)
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     tl, _store = parse_replay(args.replay, data_dir=args.data_dir)
@@ -66,6 +97,21 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"  战斗地图 : {tl.map_zh_name} ({tl.map_space})")
     print(f"  模式/结果: {tl.battle_type_zh} · {tl.scenario_zh} | {_format_cli_result(tl)}")
     print(f"  录制玩家 : {tl.player_name} | 帧数: {len(tl.frames)}")
+    if tl.frames:
+        last_frame = tl.frames[-1]
+        ribbon_total = sum(r.count for r in last_frame.self_ribbons)
+        ribbon_kinds = len(last_frame.self_ribbons)
+        cons_slots = max((len(f.self_consumables) for f in tl.frames), default=0)
+        print(f"  主角勋带 : 累计 {ribbon_total} 枚（{ribbon_kinds} 类） | 消耗品槽位: {cons_slots} 个")
+        dmg_dealt = getattr(last_frame, "self_damage_dealt", ())
+        dmg_taken = getattr(last_frame, "self_damage_taken", ())
+        if dmg_dealt or dmg_taken:
+            dealt_ships, dealt_total = _summarize_damage_entries(dmg_dealt)
+            taken_ships, taken_total = _summarize_damage_entries(dmg_taken)
+            print(
+                f"  交火明细 : 造成伤害 {dealt_ships} 艘（合计 {dealt_total:,}） | "
+                f"承受伤害 {taken_ships} 艘（合计 {taken_total:,}）"
+            )
     print("  诊断统计 :", json.dumps(tl.diagnostics, ensure_ascii=False))
     print("\n  参战舰船（中文名）：")
     for m in sorted(tl.ships_meta.values(), key=lambda x: (x.team_id, -x.level, x.species)):
@@ -130,6 +176,9 @@ def _cmd_render(args: argparse.Namespace) -> int:
         show_torpedoes=not args.no_torpedoes,
         show_planes=not args.no_planes,
         show_chat=not args.no_chat,
+        show_ribbons=not args.no_ribbons,
+        show_consumables=not args.no_consumables,
+        show_damage_log=not args.no_damage_log,
     )
     tl, store = parse_replay(
         args.replay,
@@ -226,6 +275,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--no-torpedoes", action="store_true", help="关闭鱼雷轨迹显示")
     p_ren.add_argument("--no-planes", action="store_true", help="关闭航空中队显示")
     p_ren.add_argument("--no-chat", action="store_true", help="关闭底部局内聊天区域显示")
+    p_ren.add_argument("--no-ribbons", action="store_true", help="关闭作战勋带面板显示")
+    p_ren.add_argument("--no-consumables", action="store_true", help="关闭主角消耗品状态栏显示")
+    p_ren.add_argument("--no-damage-log", action="store_true", help="关闭交火伤害明细面板显示")
     p_ren.set_defaults(func=_cmd_render)
 
     # versions

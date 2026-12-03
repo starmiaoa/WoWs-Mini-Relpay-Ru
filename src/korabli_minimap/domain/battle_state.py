@@ -14,6 +14,7 @@ from .models import (
     BattleTimeline,
     CaptureZoneState,
     ChatMessage,
+    ConsumableSlotState,
     FighterWardState,
     KillEvent,
     PlaneState,
@@ -21,13 +22,37 @@ from .models import (
     RELATION_DIVISION,
     RELATION_ENEMY,
     RELATION_SELF,
+    RibbonCount,
     SelfBattleStats,
     ShellTracer,
+    ShipDamageEntry,
     ShipMeta,
     ShipState,
     SmokeState,
     TorpedoState,
 )
+
+# 俄服消耗品状态枚举（Vehicle.setConsumables）
+CONSUMABLE_STATE_READY = 0
+CONSUMABLE_STATE_AT_WORK = 1
+CONSUMABLE_STATE_RELOAD = 2
+CONSUMABLE_STATE_NO_AMMO = 3
+CONSUMABLE_STATE_PREPARATION = 4
+
+# 当 VersionDataStore 尚未提供 resolve_consumable_type_name 时的俄服枚举兜底表
+_FALLBACK_CONSUMABLE_TYPE_NAMES: dict[int, str] = {
+    0: "crashCrew",
+    1: "scout",
+    2: "airDefenseDisp",
+    3: "speedBoosters",
+    5: "artilleryBoosters",
+    7: "smokeGenerator",
+    9: "regenCrew",
+    10: "fighter",
+    11: "sonar",
+    12: "torpedoReloader",
+    13: "rls",
+}
 
 CHAT_CHANNEL_ZH: dict[str, str] = {
     "battle_common": "全部",
@@ -88,6 +113,8 @@ class _MutableShip:
     death_clock: float | None = None
     kills_count: int = 0
     active_consumables: dict[int, ActiveConsumable] = field(default_factory=dict)
+    last_health: float | None = None
+    hp_lost: float = 0.0
 
 
 @dataclass
@@ -173,6 +200,28 @@ class _MutableFighterWard:
     expires_clock: float
 
 
+@dataclass
+class _MutableConsumableSlot:
+    consumable_type_id: int
+    consumable_type: str
+    icon_key: str
+    state: int              # 0=READY, 1=AT_WORK, 2=RELOAD, 3=NO_AMMO, 4=PREPARATION
+    num_uses_left: int      # -1=unlimited, 0=empty, >0=charges
+    is_enabled: bool
+    work_time: float = 0.0
+    reload_time: float = 0.0
+    prep_time: float = 0.0
+    dist_ship_bw: float = 0.0
+    dist_torpedo_bw: float = 0.0
+    radius_bw: float = 0.0
+    state_start_clock: float = 0.0
+    state_end_clock: float = 0.0
+    state_duration: float = 0.0
+    cooldown_end_clock: float = 0.0
+    metadata_resolved: bool = False
+    has_server_work_time: bool = False
+
+
 def _clean_internal_ship_name(internal: str) -> str:
     """当船名在词库中缺失时的最后兜底清洗，例如 PFSC211_La_Rochelle -> La Rochelle。"""
     if not internal:
@@ -249,6 +298,21 @@ class BattleStateMachine:
         self.damage_stat_map: dict[tuple[int, int], tuple[int, float]] = {}
         self.self_kills: int = 0
 
+        # 主角按舰船明细伤害追踪（对敌输出 & 承受来自各敌舰的伤害）
+        self._outgoing_damage_by_victim: dict[int, float] = {}
+        self._incoming_damage_by_attacker: dict[int, float] = {}
+        self._pending_incoming_by_target: dict[int, list[tuple[float, list[dict[str, Any]]]]] = {}
+        self._pending_incoming_shells: list[list[Any]] = []
+        self._recent_periodic_attackers: dict[int, tuple[float, float]] = {}
+        self._pov_death_pending_reconcile: bool = False
+        self._pov_death_clock: float = 0.0
+        self._pov_killer_vid: int = 0
+
+        # 主角勋带与全舰消耗品槽位状态机（不过滤 player_vehicle_id，兼容 setConsumables 先于 attached_vehicle 到达）
+        self._sub_ribbons: dict[int, int] = {}
+        self._main_ribbon_order: list[int] = []
+        self._vehicle_consumables: dict[int, list[_MutableConsumableSlot]] = {}
+
         # 时间轴采样状态
         self.frames: list[BattleFrame] = []
         self._last_snapshot_time_left: int | None = None
@@ -281,6 +345,7 @@ class BattleStateMachine:
         if vehicle_id > 0:
             self.player_vehicle_id = vehicle_id
             self._refresh_relations()
+            self._flush_buffered_incoming_for_pov()
 
     def register_roster(self, raw_players: list[dict[str, Any]]) -> None:
         """从 0x1d 或 Block 1 注册全员参战舰船，自动完成俄服汉化映射。"""
@@ -320,6 +385,8 @@ class BattleStateMachine:
             clan = str(p.get("clan_tag", "") or "")
             div_id = int(p.get("division_id", 0) or 0)
             chat_sid = int(p.get("chat_sender_id", 0) or 0)
+            raw_eq = p.get("equipped_params_ids")
+            equipped_ids = tuple(int(x) for x in raw_eq) if raw_eq else ()
 
             ship_data = self.store.get_ship(params_id)
             if ship_data:
@@ -377,6 +444,7 @@ class BattleStateMachine:
                 main_battery_range_m=main_range,
                 division_id=div_id,
                 chat_sender_id=chat_sid,
+                equipped_params_ids=equipped_ids,
             )
 
             existing = self.ships.get(vid)
@@ -398,12 +466,17 @@ class BattleStateMachine:
                     if existing.hp == 0 and existing.is_alive:
                         existing.hp = max_hp
 
+            if vid in self._vehicle_consumables:
+                self._refresh_vehicle_consumable_meta(vid, clock=self._max_valid_clock)
+
             if aid > 0:
                 self.avatar_to_vehicle[aid] = vid
             if chat_sid > 0:
                 self.chat_sender_to_vehicle[chat_sid] = vid
             if db_id > 0:
                 self.db_to_vehicle[db_id] = vid
+
+        self._flush_buffered_incoming_for_pov()
 
     def _refresh_relations(self) -> None:
         if not self.ships or not self.player_vehicle_id:
@@ -422,30 +495,20 @@ class BattleStateMachine:
             else:
                 rel = RELATION_ENEMY
             if rel != s.meta.relation:
-                m = s.meta
-                s.meta = ShipMeta(
-                    vehicle_id=m.vehicle_id,
-                    avatar_id=m.avatar_id,
-                    account_db_id=m.account_db_id,
-                    player_name=m.player_name,
-                    clan_tag=m.clan_tag,
-                    team_id=m.team_id,
-                    relation=rel,
-                    ship_params_id=m.ship_params_id,
-                    internal_name=m.internal_name,
-                    index=m.index,
-                    species=m.species,
-                    level=m.level,
-                    nation=m.nation,
-                    zh_name=m.zh_name,
-                    ru_name=m.ru_name,
-                    max_hp=m.max_hp,
-                    main_battery_range_m=m.main_battery_range_m,
-                    division_id=m.division_id,
-                    chat_sender_id=m.chat_sender_id,
-                )
+                s.meta = replace(s.meta, relation=rel)
 
     # ---------------- 实体与位置事件 ----------------
+
+    @staticmethod
+    def _update_ship_health(ship: _MutableShip, new_health: float) -> None:
+        """按浮点精度追踪单船累计损失血量（仅计扣血，忽略维修回血）。"""
+        clamped = max(0.0, float(new_health))
+        if ship.last_health is None:
+            ship.last_health = clamped
+        else:
+            if clamped < ship.last_health:
+                ship.hp_lost += ship.last_health - clamped
+            ship.last_health = clamped
 
     def on_vehicle_create(
         self, vehicle_id: int, x: float, z: float, yaw: float, state: dict[str, Any], clock: float
@@ -462,9 +525,12 @@ class BattleStateMachine:
         if "maxHealth" in state and float(state["maxHealth"]) > 0:
             ship.max_hp = int(round(float(state["maxHealth"])))
         if "health" in state:
-            hp_val = int(round(float(state["health"])))
-            if hp_val >= 0:
-                ship.hp = hp_val
+            raw_h = float(state["health"])
+            if raw_h >= 0.0:
+                self._update_ship_health(ship, raw_h)
+                ship.hp = int(round(raw_h))
+        elif ship.last_health is None and ship.max_hp > 0:
+            ship.last_health = float(ship.max_hp)
         if "isAlive" in state:
             ship.is_alive = bool(state["isAlive"])
         if "visibilityFlags" in state:
@@ -528,7 +594,11 @@ class BattleStateMachine:
         if ship is None:
             return
         if prop_name == "health":
-            ship.hp = max(0, int(round(float(value))))
+            raw_h = max(0.0, float(value))
+            if ship.last_health is None and ship.max_hp > 0 and raw_h < float(ship.max_hp):
+                ship.last_health = float(ship.max_hp)
+            self._update_ship_health(ship, raw_h)
+            ship.hp = int(round(raw_h))
         elif prop_name == "maxHealth":
             mh = int(round(float(value)))
             if mh > 0:
@@ -738,6 +808,9 @@ class BattleStateMachine:
         """在均匀步长采样模式下按战局时钟推进采样帧（实现倍速与输出帧率解耦）。"""
         if clock > self._max_valid_clock:
             self._max_valid_clock = clock
+        if self._pov_death_pending_reconcile and clock > self._pov_death_clock + 0.001:
+            self._reconcile_incoming_damage(self._pov_death_clock, killer_vid=self._pov_killer_vid)
+            self._pov_death_pending_reconcile = False
         if not self._uniform_sampling or not self._sampling_active or self._battle_ended:
             return
         if self._next_sample_clock is None or clock < self._next_sample_clock:
@@ -753,6 +826,10 @@ class BattleStateMachine:
 
     def on_battle_end(self, clock: float) -> None:
         self.battle_ended_in_replay = True
+        if self._pov_death_pending_reconcile:
+            self._reconcile_incoming_damage(self._pov_death_clock, killer_vid=self._pov_killer_vid)
+            self._pov_death_pending_reconcile = False
+        self._reconcile_incoming_damage(clock, killer_vid=0)
         if not self._battle_ended:
             self._emit_frame(clock)
             self._battle_ended = True
@@ -773,6 +850,10 @@ class BattleStateMachine:
                 killer.kills_count += 1
         if killer_id == self.player_vehicle_id and victim_id != self.player_vehicle_id:
             self.self_kills += 1
+        if victim_id == self.player_vehicle_id and self.player_vehicle_id > 0:
+            self._pov_death_pending_reconcile = True
+            self._pov_death_clock = clock
+            self._pov_killer_vid = killer_id
 
         reason_zh = DEATH_REASON_ZH.get(death_reason_id, "击沉")
         self.kills.append(
@@ -828,6 +909,209 @@ class BattleStateMachine:
         for k, v in stat_dict.items():
             if isinstance(k, (tuple, list)) and len(k) == 2 and isinstance(v, (tuple, list)) and len(v) >= 2:
                 self.damage_stat_map[(int(k[0]), int(k[1]))] = (int(v[0]), float(v[1]))
+
+    def on_victim_damage_stat(self, victim_dmg: dict[int, float]) -> None:
+        """同步主角对各敌舰累计输出伤害（Avatar.receiveDamageStat 第 2 参数，覆写语义，忽略 0.0 阵亡占位）。"""
+        for vid, val in victim_dmg.items():
+            try:
+                vid_int = int(vid)
+                val_f = float(val)
+            except (TypeError, ValueError):
+                continue
+            if vid_int > 0 and val_f > 0.0:
+                self._outgoing_damage_by_victim[vid_int] = val_f
+
+    def on_incoming_shell_info(self, attacker_vid: int, dmg: float, clock: float) -> None:
+        """记录命中主角的来袭伤害事件（Avatar.receiveShellInfo, flags & 1 != 0），用于阵亡瞬间的未刷新伤害归因。"""
+        if attacker_vid <= 0 or dmg <= 0.0:
+            return
+        cutoff = clock - 3.0
+        if self._pending_incoming_shells:
+            self._pending_incoming_shells = [
+                item for item in self._pending_incoming_shells if float(item[0]) >= cutoff
+            ]
+        self._pending_incoming_shells.append([float(clock), int(attacker_vid), float(dmg)])
+
+    def _flush_buffered_incoming_for_pov(self) -> None:
+        if self.player_vehicle_id <= 0 or not self._pending_incoming_by_target:
+            return
+        buffered = self._pending_incoming_by_target.pop(self.player_vehicle_id, None)
+        self._pending_incoming_by_target.clear()
+        if buffered:
+            for clk, entries in buffered:
+                self._apply_pov_damages_on_ship(entries, clk)
+
+    def on_vehicle_damages_on_ship(self, eid: int, entries: list[dict[str, Any]], clock: float) -> None:
+        """处理 Vehicle.receiveDamagesOnShip：累加主角承受来自各攻击者的即时与周期伤害。"""
+        if not entries:
+            return
+        if self.player_vehicle_id <= 0:
+            self._pending_incoming_by_target.setdefault(eid, []).append((clock, list(entries)))
+            return
+        if eid != self.player_vehicle_id:
+            return
+        self._apply_pov_damages_on_ship(entries, clock)
+
+    def _apply_pov_damages_on_ship(self, entries: list[dict[str, Any]], clock: float) -> None:
+        cutoff = clock - 3.0
+        if self._pending_incoming_shells:
+            self._pending_incoming_shells = [
+                item for item in self._pending_incoming_shells if float(item[0]) >= cutoff
+            ]
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            try:
+                att_vid = int(item.get("vehicleID", 0) or 0)
+                inst = float(item.get("instantDamage", 0.0) or 0.0)
+                per = float(item.get("periodicDamage", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            tot = inst + per
+            if att_vid <= 0 or tot <= 0.0:
+                continue
+            self._incoming_damage_by_attacker[att_vid] = (
+                self._incoming_damage_by_attacker.get(att_vid, 0.0) + tot
+            )
+            if per > 0.0:
+                self._recent_periodic_attackers[att_vid] = (clock, per)
+            if inst > 0.0 and self._pending_incoming_shells:
+                rem_inst = inst
+                consumed_count = 0
+                new_pending: list[list[Any]] = []
+                for p_item in self._pending_incoming_shells:
+                    if rem_inst > 0.0 and int(p_item[1]) == att_vid:
+                        p_dmg = float(p_item[2])
+                        if consumed_count > 0 and rem_inst <= 0.5 * consumed_count and p_dmg > rem_inst * 2.0:
+                            rem_inst = 0.0
+                            new_pending.append(p_item)
+                            continue
+                        if p_dmg <= rem_inst:
+                            rem_inst -= p_dmg
+                            consumed_count += 1
+                            continue
+                        leftover = p_dmg - rem_inst
+                        if leftover <= 0.5 * (consumed_count + 1) and leftover < p_dmg * 0.1:
+                            rem_inst = 0.0
+                            consumed_count += 1
+                            continue
+                        p_item[2] = leftover
+                        rem_inst = 0.0
+                        consumed_count += 1
+                    new_pending.append(p_item)
+                self._pending_incoming_shells = new_pending
+
+    def _reconcile_incoming_damage(self, clock: float, killer_vid: int = 0) -> None:
+        """在主角阵亡后或战局结束时，将尚未刷新的最后一拍血量损失归因到对应攻击者。"""
+        if self.player_vehicle_id <= 0:
+            return
+        own = self.ships.get(self.player_vehicle_id)
+        if own is None:
+            return
+        if not own.is_alive and own.last_health is not None and own.last_health > 0.0:
+            self._update_ship_health(own, 0.0)
+
+        pov_hp_lost = own.hp_lost
+        recorded = sum(self._incoming_damage_by_attacker.values())
+        residual = pov_hp_lost - recorded
+        if residual <= 0.5:
+            if not own.is_alive:
+                self._pending_incoming_shells.clear()
+            return
+
+        cutoff = clock - 2.0
+        recent_shells: list[tuple[float, int, float]] = [
+            (float(item[0]), int(item[1]), float(item[2]))
+            for item in self._pending_incoming_shells
+            if float(item[0]) >= cutoff and int(item[1]) > 0 and float(item[2]) > 0.0
+        ]
+        if recent_shells:
+            by_att: dict[int, float] = {}
+            for _t, att_vid, dmg in recent_shells:
+                by_att[att_vid] = by_att.get(att_vid, 0.0) + dmg
+            pending_total = sum(by_att.values())
+            if pending_total > 0.0:
+                if pending_total <= residual + 2.0:
+                    if pending_total <= residual:
+                        for att_vid, amt in by_att.items():
+                            self._incoming_damage_by_attacker[att_vid] = (
+                                self._incoming_damage_by_attacker.get(att_vid, 0.0) + amt
+                            )
+                        residual -= pending_total
+                        if 0.0 < residual <= 2.0:
+                            target_att = (
+                                killer_vid
+                                if (killer_vid > 0 and killer_vid in by_att)
+                                else max(by_att.items(), key=lambda kv: kv[1])[0]
+                            )
+                            self._incoming_damage_by_attacker[target_att] = (
+                                self._incoming_damage_by_attacker.get(target_att, 0.0) + residual
+                            )
+                            residual = 0.0
+                    else:
+                        scale = residual / pending_total
+                        for att_vid, amt in by_att.items():
+                            self._incoming_damage_by_attacker[att_vid] = (
+                                self._incoming_damage_by_attacker.get(att_vid, 0.0) + amt * scale
+                            )
+                        residual = 0.0
+                else:
+                    rem = residual
+                    ordered_shells = sorted(
+                        recent_shells,
+                        key=lambda x: (1 if (killer_vid > 0 and x[1] == killer_vid) else 0, x[0]),
+                        reverse=True,
+                    )
+                    for _t, att_vid, dmg in ordered_shells:
+                        if rem <= 1e-6:
+                            break
+                        take = min(rem, dmg)
+                        self._incoming_damage_by_attacker[att_vid] = (
+                            self._incoming_damage_by_attacker.get(att_vid, 0.0) + take
+                        )
+                        rem -= take
+                    residual = rem
+            self._pending_incoming_shells.clear()
+
+        if residual > 0.5:
+            if killer_vid > 0 and killer_vid != self.player_vehicle_id:
+                self._incoming_damage_by_attacker[killer_vid] = (
+                    self._incoming_damage_by_attacker.get(killer_vid, 0.0) + residual
+                )
+            else:
+                active_periodic = [
+                    (att_vid, t, per_dmg)
+                    for att_vid, (t, per_dmg) in self._recent_periodic_attackers.items()
+                    if (clock - t) <= 2.5 and att_vid > 0 and att_vid != self.player_vehicle_id
+                ]
+                if active_periodic:
+                    active_periodic.sort(key=lambda x: (x[1], x[2]), reverse=True)
+                    best_att = active_periodic[0][0]
+                    self._incoming_damage_by_attacker[best_att] = (
+                        self._incoming_damage_by_attacker.get(best_att, 0.0) + residual
+                    )
+
+    def _snapshot_damage_tables(self) -> tuple[tuple[ShipDamageEntry, ...], tuple[ShipDamageEntry, ...]]:
+        dealt_items = [
+            (vid, int(round(val)))
+            for vid, val in self._outgoing_damage_by_victim.items()
+            if int(round(val)) > 0
+        ]
+        dealt_items.sort(key=lambda kv: (-kv[1], kv[0]))
+        self_damage_dealt = tuple(
+            ShipDamageEntry(vehicle_id=vid, damage=dmg) for vid, dmg in dealt_items
+        )
+
+        taken_items = [
+            (vid, int(round(val)))
+            for vid, val in self._incoming_damage_by_attacker.items()
+            if int(round(val)) > 0
+        ]
+        taken_items.sort(key=lambda kv: (-kv[1], kv[0]))
+        self_damage_taken = tuple(
+            ShipDamageEntry(vehicle_id=vid, damage=dmg) for vid, dmg in taken_items
+        )
+        return self_damage_dealt, self_damage_taken
 
     def on_artillery_shots(self, packs: list[dict[str, Any]], clock: float) -> None:
         for pack in packs:
@@ -1018,27 +1302,444 @@ class BattleStateMachine:
     def on_ward_remove(self, squadron_id: int) -> None:
         self.fighter_wards.pop(squadron_id, None)
 
-    def on_consumable_used(self, vehicle_id: int, consumable_id: int, work_time: float, clock: float) -> None:
+    # ---------------- 勋带与消耗品状态机 ----------------
+
+    def _resolve_ribbon_main(self, sub_ribbon_id: int) -> tuple[int, str]:
+        resolver = getattr(self.store, "resolve_ribbon_main", None)
+        if callable(resolver):
+            try:
+                res = resolver(sub_ribbon_id)
+                if isinstance(res, (tuple, list)) and len(res) >= 2:
+                    return int(res[0]), str(res[1])
+            except Exception:
+                pass
+        return int(sub_ribbon_id), f"ribbon_{sub_ribbon_id}"
+
+    def _resolve_consumable_type_name(self, consumable_type_id: int) -> str:
+        resolver = getattr(self.store, "resolve_consumable_type_name", None)
+        if callable(resolver):
+            try:
+                name = resolver(consumable_type_id)
+                if name:
+                    return str(name)
+            except Exception:
+                pass
+        return _FALLBACK_CONSUMABLE_TYPE_NAMES.get(consumable_type_id, f"c_{consumable_type_id}")
+
+    def _resolve_ship_consumable_info(
+        self, vehicle_id: int, consumable_type_id: int
+    ) -> tuple[dict[str, Any], bool]:
+        """解析指定舰船某个消耗品槽位的变体参数；兼容尚未实现新接口的旧版/测试 store。"""
         ship = self.ships.get(vehicle_id)
-        if ship is None or work_time <= 0:
+        ship_params_id = ship.meta.ship_params_id if ship is not None else 0
+        equipped_ids = ship.meta.equipped_params_ids if ship is not None else ()
+        fallback_ctype = self._resolve_consumable_type_name(consumable_type_id)
+
+        resolver = getattr(self.store, "resolve_ship_consumable_info", None)
+        if callable(resolver):
+            try:
+                res = resolver(ship_params_id, equipped_ids, consumable_type_id)
+                if isinstance(res, dict):
+                    ctype = str(res.get("consumable_type") or fallback_ctype)
+                    info = {
+                        "consumable_type": ctype,
+                        "icon_key": str(res.get("icon_key") or ctype),
+                        "work_time": float(res.get("work_time", 0.0) or 0.0),
+                        "reload_time": float(res.get("reload_time", 0.0) or 0.0),
+                        "preparation_time": float(res.get("preparation_time", 0.0) or 0.0),
+                        "num_consumables": int(
+                            res["num_consumables"] if res.get("num_consumables") is not None else -1
+                        ),
+                        "dist_ship_bw": float(res.get("dist_ship_bw", 0.0) or 0.0),
+                        "dist_torpedo_bw": float(res.get("dist_torpedo_bw", 0.0) or 0.0),
+                        "radius_bw": float(res.get("radius_bw", 0.0) or 0.0),
+                    }
+                    return info, (ship is not None and ship_params_id > 0)
+            except Exception:
+                pass
+
+        default_dist = 166.7 if fallback_ctype == "sonar" else (333.3 if fallback_ctype == "rls" else 0.0)
+        return (
+            {
+                "consumable_type": fallback_ctype,
+                "icon_key": fallback_ctype,
+                "work_time": 0.0,
+                "reload_time": 0.0,
+                "preparation_time": 0.0,
+                "num_consumables": -1,
+                "dist_ship_bw": default_dist,
+                "dist_torpedo_bw": 0.0,
+                "radius_bw": 0.0,
+            },
+            False,
+        )
+
+    def _sync_minimap_consumable_ring(
+        self,
+        vehicle_id: int,
+        consumable_id: int,
+        consumable_type: str,
+        dist_ship_bw: float,
+        expires_clock: float,
+    ) -> None:
+        ship = self.ships.get(vehicle_id)
+        if ship is None:
             return
-        # 俄服常见雷达/水听 ID（若未来扩展可在 consumables.json 中动态查表）
-        ctype = ""
-        radius_bw = 0.0
-        if consumable_id == 10:      # 俄服水听 sonar
-            ctype = "sonar"
-            radius_bw = 166.7        # 默认 5.0 km / 30m
-        elif consumable_id == 12:    # 俄服雷达 rls
-            ctype = "rls"
-            radius_bw = 333.3        # 默认 10.0 km / 30m
+        if consumable_type == "sonar":
+            radius_bw = dist_ship_bw if dist_ship_bw > 0.0 else 166.7
+        elif consumable_type == "rls":
+            radius_bw = dist_ship_bw if dist_ship_bw > 0.0 else 333.3
         else:
-            ctype = f"c_{consumable_id}"
+            radius_bw = 0.0
         ship.active_consumables[consumable_id] = ActiveConsumable(
-            consumable_type=ctype,
+            consumable_type=consumable_type,
             consumable_id=consumable_id,
             radius_bw=radius_bw,
+            expires_clock=expires_clock,
+        )
+
+    def _refresh_vehicle_consumable_meta(self, vehicle_id: int, clock: float | None = None) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        ship = self.ships.get(vehicle_id)
+        if not slots or ship is None:
+            return
+        if not callable(getattr(self.store, "resolve_ship_consumable_info", None)):
+            return
+        now_clock = self._max_valid_clock if clock is None else clock
+        for slot in slots:
+            if slot.metadata_resolved:
+                continue
+            info, resolved = self._resolve_ship_consumable_info(vehicle_id, slot.consumable_type_id)
+            if not resolved:
+                continue
+            slot.metadata_resolved = True
+            slot.consumable_type = info["consumable_type"]
+            slot.icon_key = info["icon_key"]
+            slot.dist_ship_bw = info["dist_ship_bw"]
+            slot.dist_torpedo_bw = info["dist_torpedo_bw"]
+            slot.radius_bw = info["radius_bw"]
+            if not slot.has_server_work_time and info["work_time"] > 0.0:
+                slot.work_time = info["work_time"]
+            if info["reload_time"] > 0.0:
+                slot.reload_time = info["reload_time"]
+            if info["preparation_time"] > 0.0:
+                slot.prep_time = info["preparation_time"]
+
+            if slot.state == CONSUMABLE_STATE_AT_WORK and slot.work_time > slot.state_duration:
+                slot.state_duration = slot.work_time
+                slot.state_end_clock = slot.state_start_clock + slot.state_duration
+            elif slot.state == CONSUMABLE_STATE_RELOAD and slot.reload_time > slot.state_duration:
+                slot.state_duration = slot.reload_time
+                slot.state_end_clock = slot.state_start_clock + slot.state_duration
+            elif slot.state == CONSUMABLE_STATE_PREPARATION and slot.prep_time > slot.state_duration:
+                slot.state_duration = slot.prep_time
+                slot.state_end_clock = slot.state_start_clock + slot.state_duration
+
+            if (
+                slot.state == CONSUMABLE_STATE_AT_WORK
+                and slot.consumable_type in ("sonar", "rls")
+                and slot.state_end_clock > now_clock
+            ):
+                self._sync_minimap_consumable_ring(
+                    vehicle_id=vehicle_id,
+                    consumable_id=slot.consumable_type_id,
+                    consumable_type=slot.consumable_type,
+                    dist_ship_bw=slot.dist_ship_bw,
+                    expires_clock=slot.state_end_clock,
+                )
+
+    def _advance_consumable_slot(self, slot: _MutableConsumableSlot, clock: float) -> None:
+        """按战局时钟推进单个消耗品槽位的定时状态转换（AT_WORK -> RELOAD/NO_AMMO/READY, RELOAD/PREP -> READY）。"""
+        if (
+            slot.state == CONSUMABLE_STATE_AT_WORK
+            and slot.state_end_clock > 0.0
+            and clock >= slot.state_end_clock
+        ):
+            work_end = slot.state_end_clock
+            if slot.reload_time > 0.0:
+                slot.cooldown_end_clock = work_end + slot.reload_time
+            if slot.num_uses_left == 0:
+                slot.state = CONSUMABLE_STATE_NO_AMMO
+                slot.state_start_clock = work_end
+                slot.state_duration = 0.0
+                slot.state_end_clock = 0.0
+            elif slot.reload_time > 0.0:
+                slot.state = CONSUMABLE_STATE_RELOAD
+                slot.state_start_clock = work_end
+                slot.state_duration = slot.reload_time
+                slot.state_end_clock = work_end + slot.reload_time
+            else:
+                slot.state = CONSUMABLE_STATE_READY
+                slot.state_start_clock = work_end
+                slot.state_duration = 0.0
+                slot.state_end_clock = 0.0
+
+        if (
+            slot.state in (CONSUMABLE_STATE_RELOAD, CONSUMABLE_STATE_PREPARATION)
+            and slot.state_end_clock > 0.0
+            and clock >= slot.state_end_clock
+        ):
+            slot.state = CONSUMABLE_STATE_READY
+            slot.state_start_clock = slot.state_end_clock
+            slot.state_duration = 0.0
+            slot.state_end_clock = 0.0
+
+    def on_ribbons_sync(self, ribbons_list: list[Any], clock: float) -> None:
+        """同步主角当前累计子勋带列表（Avatar.privateVehicleState.ribbons）。"""
+        _ = clock
+        if not isinstance(ribbons_list, list):
+            return
+        for item in ribbons_list:
+            if not isinstance(item, dict):
+                continue
+            raw_rid = item.get("ribbonId")
+            raw_cnt = item.get("count")
+            if raw_rid is None or raw_cnt is None:
+                continue
+            try:
+                rid = int(raw_rid)
+                cnt = int(raw_cnt)
+            except (TypeError, ValueError):
+                continue
+            self._sub_ribbons[rid] = cnt
+            if cnt > 0:
+                main_id, _main_name = self._resolve_ribbon_main(rid)
+                if main_id not in self._main_ribbon_order:
+                    self._main_ribbon_order.append(main_id)
+
+    def on_set_consumables(
+        self,
+        vehicle_id: int,
+        slots: list[tuple[int, int, int, bool, float]],
+        clock: float,
+    ) -> None:
+        """同步舰船消耗品快捷栏（支持任意舰船及在 attached_vehicle 之前到达）。"""
+        prev_by_cid = {
+            s.consumable_type_id: s for s in self._vehicle_consumables.get(vehicle_id, ())
+        }
+        new_slots: list[_MutableConsumableSlot] = []
+        ship = self.ships.get(vehicle_id)
+
+        for cid, state, num_uses_left, is_enabled, time_passed in slots:
+            tp = max(0.0, float(time_passed))
+            info, resolved = self._resolve_ship_consumable_info(vehicle_id, cid)
+            prev = prev_by_cid.get(cid)
+            has_server_wt = bool(prev is not None and prev.has_server_work_time and prev.work_time > 0.0)
+            work_time = prev.work_time if has_server_wt else info["work_time"]
+            reload_time = info["reload_time"]
+            prep_time = info["preparation_time"]
+
+            if state == CONSUMABLE_STATE_AT_WORK:
+                dur = max(work_time, tp + 0.1)
+                state_start = clock - tp
+                state_end = state_start + dur
+            elif state == CONSUMABLE_STATE_RELOAD:
+                dur = max(reload_time, tp + 0.1)
+                state_start = clock - tp
+                state_end = state_start + dur
+            elif state == CONSUMABLE_STATE_PREPARATION:
+                dur = max(prep_time, tp + 0.1)
+                state_start = clock - tp
+                state_end = state_start + dur
+            else:
+                dur = 0.0
+                state_start = clock
+                state_end = 0.0
+
+            slot = _MutableConsumableSlot(
+                consumable_type_id=cid,
+                consumable_type=info["consumable_type"],
+                icon_key=info["icon_key"],
+                state=state,
+                num_uses_left=num_uses_left,
+                is_enabled=is_enabled,
+                work_time=work_time,
+                reload_time=reload_time,
+                prep_time=prep_time,
+                dist_ship_bw=info["dist_ship_bw"],
+                dist_torpedo_bw=info["dist_torpedo_bw"],
+                radius_bw=info["radius_bw"],
+                state_start_clock=state_start,
+                state_end_clock=state_end,
+                state_duration=dur,
+                metadata_resolved=resolved,
+                has_server_work_time=has_server_wt,
+            )
+            new_slots.append(slot)
+
+            # 舰船进入 AOI 时若水听/雷达正处于 AT_WORK，同步其小地图探测环
+            if ship is not None and slot.consumable_type in ("sonar", "rls"):
+                if state == CONSUMABLE_STATE_AT_WORK:
+                    rem = max(0.0, state_end - clock)
+                    if rem > 0.0:
+                        self._sync_minimap_consumable_ring(
+                            vehicle_id=vehicle_id,
+                            consumable_id=cid,
+                            consumable_type=slot.consumable_type,
+                            dist_ship_bw=slot.dist_ship_bw,
+                            expires_clock=clock + rem,
+                        )
+                else:
+                    ship.active_consumables.pop(cid, None)
+
+        self._vehicle_consumables[vehicle_id] = new_slots
+
+    def on_consumable_used(self, vehicle_id: int, consumable_id: int, work_time: float, clock: float) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        if slots:
+            if any(not s.metadata_resolved for s in slots) and vehicle_id in self.ships:
+                self._refresh_vehicle_consumable_meta(vehicle_id, clock=clock)
+            for slot in slots:
+                if slot.consumable_type_id != consumable_id:
+                    continue
+                self._advance_consumable_slot(slot, clock)
+                if slot.num_uses_left > 0:
+                    slot.num_uses_left -= 1
+                if work_time > 0.0:
+                    slot.state = CONSUMABLE_STATE_AT_WORK
+                    slot.work_time = work_time
+                    slot.has_server_work_time = True
+                    slot.state_start_clock = clock
+                    slot.state_duration = work_time
+                    slot.state_end_clock = clock + work_time
+                else:
+                    if slot.reload_time > 0.0:
+                        slot.cooldown_end_clock = clock + slot.reload_time
+                    if slot.num_uses_left == 0:
+                        slot.state = CONSUMABLE_STATE_NO_AMMO
+                        slot.state_start_clock = clock
+                        slot.state_duration = 0.0
+                        slot.state_end_clock = 0.0
+                    elif slot.reload_time > 0.0:
+                        slot.state = CONSUMABLE_STATE_RELOAD
+                        slot.state_start_clock = clock
+                        slot.state_duration = slot.reload_time
+                        slot.state_end_clock = clock + slot.reload_time
+                    else:
+                        slot.state = CONSUMABLE_STATE_READY
+                        slot.state_start_clock = clock
+                        slot.state_duration = 0.0
+                        slot.state_end_clock = 0.0
+                break
+
+        ship = self.ships.get(vehicle_id)
+        if ship is None or work_time <= 0.0:
+            return
+        info, _ = self._resolve_ship_consumable_info(vehicle_id, consumable_id)
+        self._sync_minimap_consumable_ring(
+            vehicle_id=vehicle_id,
+            consumable_id=consumable_id,
+            consumable_type=info["consumable_type"],
+            dist_ship_bw=info["dist_ship_bw"],
             expires_clock=clock + work_time,
         )
+
+    def on_consumable_interrupted(self, vehicle_id: int, consumable_id: int, clock: float) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        if slots:
+            if any(not s.metadata_resolved for s in slots) and vehicle_id in self.ships:
+                self._refresh_vehicle_consumable_meta(vehicle_id, clock=clock)
+            for slot in slots:
+                if slot.consumable_type_id != consumable_id:
+                    continue
+                self._advance_consumable_slot(slot, clock)
+                if slot.state == CONSUMABLE_STATE_AT_WORK:
+                    if slot.reload_time > 0.0:
+                        slot.cooldown_end_clock = clock + slot.reload_time
+                    if slot.num_uses_left == 0:
+                        slot.state = CONSUMABLE_STATE_NO_AMMO
+                        slot.state_start_clock = clock
+                        slot.state_duration = 0.0
+                        slot.state_end_clock = 0.0
+                    elif slot.reload_time > 0.0:
+                        slot.state = CONSUMABLE_STATE_RELOAD
+                        slot.state_start_clock = clock
+                        slot.state_duration = slot.reload_time
+                        slot.state_end_clock = clock + slot.reload_time
+                    else:
+                        slot.state = CONSUMABLE_STATE_READY
+                        slot.state_start_clock = clock
+                        slot.state_duration = 0.0
+                        slot.state_end_clock = 0.0
+                break
+
+        ship = self.ships.get(vehicle_id)
+        if ship is not None:
+            ship.active_consumables.pop(consumable_id, None)
+
+    def on_change_consumables_count(
+        self, vehicle_id: int, consumable_ids: list[int], delta: int, clock: float
+    ) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        if not slots or not consumable_ids:
+            return
+        targets = set(consumable_ids)
+        for slot in slots:
+            if slot.consumable_type_id not in targets:
+                continue
+            self._advance_consumable_slot(slot, clock)
+            if slot.num_uses_left < 0:
+                continue
+            prev_state = slot.state
+            slot.num_uses_left = max(0, slot.num_uses_left + delta)
+            if prev_state == CONSUMABLE_STATE_NO_AMMO and slot.num_uses_left > 0:
+                if slot.reload_time > 0.0 and clock < slot.cooldown_end_clock:
+                    slot.state = CONSUMABLE_STATE_RELOAD
+                    slot.state_start_clock = slot.cooldown_end_clock - slot.reload_time
+                    slot.state_duration = slot.reload_time
+                    slot.state_end_clock = slot.cooldown_end_clock
+                else:
+                    slot.state = CONSUMABLE_STATE_READY
+                    slot.state_start_clock = clock
+                    slot.state_duration = 0.0
+                    slot.state_end_clock = 0.0
+            elif slot.num_uses_left == 0 and slot.state == CONSUMABLE_STATE_READY:
+                slot.state = CONSUMABLE_STATE_NO_AMMO
+                slot.state_start_clock = clock
+                slot.state_duration = 0.0
+                slot.state_end_clock = 0.0
+
+    def on_set_unlimited_consumables(
+        self, vehicle_id: int, consumable_ids: list[int], clock: float
+    ) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        if not slots or not consumable_ids:
+            return
+        targets = set(consumable_ids)
+        for slot in slots:
+            if slot.consumable_type_id not in targets:
+                continue
+            self._advance_consumable_slot(slot, clock)
+            slot.num_uses_left = -1
+            if slot.state == CONSUMABLE_STATE_NO_AMMO:
+                if slot.reload_time > 0.0 and clock < slot.cooldown_end_clock:
+                    slot.state = CONSUMABLE_STATE_RELOAD
+                    slot.state_start_clock = slot.cooldown_end_clock - slot.reload_time
+                    slot.state_duration = slot.reload_time
+                    slot.state_end_clock = slot.cooldown_end_clock
+                else:
+                    slot.state = CONSUMABLE_STATE_READY
+                    slot.state_start_clock = clock
+                    slot.state_duration = 0.0
+                    slot.state_end_clock = 0.0
+
+    def on_set_nullified_consumables(
+        self, vehicle_id: int, consumable_ids: list[int], clock: float
+    ) -> None:
+        slots = self._vehicle_consumables.get(vehicle_id)
+        if not slots or not consumable_ids:
+            return
+        targets = set(consumable_ids)
+        for slot in slots:
+            if slot.consumable_type_id not in targets:
+                continue
+            self._advance_consumable_slot(slot, clock)
+            slot.num_uses_left = 0
+            if slot.state != CONSUMABLE_STATE_AT_WORK:
+                slot.state = CONSUMABLE_STATE_NO_AMMO
+                slot.state_start_clock = clock
+                slot.state_duration = 0.0
+                slot.state_end_clock = 0.0
 
     # ---------------- 时间轴采样与终局整理 ----------------
 
@@ -1064,6 +1765,10 @@ class BattleStateMachine:
         return int(math.ceil((self.win_score - score) / rate_per_sec))
 
     def _emit_frame(self, clock: float) -> None:
+        if self._pov_death_pending_reconcile and clock > self._pov_death_clock + 0.001:
+            self._reconcile_incoming_damage(self._pov_death_clock, killer_vid=self._pov_killer_vid)
+            self._pov_death_pending_reconcile = False
+
         # 1. 清理过期弹道、推进鱼雷位置、清理过期消耗品
         active_shells: list[ShellTracer] = []
         still_alive_shells: list[_MutableShell] = []
@@ -1226,6 +1931,63 @@ class BattleStateMachine:
             elif stat_type == 3:
                 spot_dmg += dmg
 
+        # 7. 主角主勋带聚合快照（按首次出现顺序排列，避免帧间抖动）
+        ribbon_totals: dict[int, int] = {}
+        ribbon_names: dict[int, str] = {}
+        for sub_id, cnt in self._sub_ribbons.items():
+            if cnt <= 0:
+                continue
+            main_id, main_name = self._resolve_ribbon_main(sub_id)
+            ribbon_totals[main_id] = ribbon_totals.get(main_id, 0) + cnt
+            if main_id not in ribbon_names:
+                ribbon_names[main_id] = main_name
+            if main_id not in self._main_ribbon_order:
+                self._main_ribbon_order.append(main_id)
+        self_ribbons = tuple(
+            RibbonCount(
+                ribbon_id=mid,
+                main_name=ribbon_names.get(mid, f"ribbon_{mid}"),
+                count=ribbon_totals[mid],
+            )
+            for mid in self._main_ribbon_order
+            if ribbon_totals.get(mid, 0) > 0
+        )
+
+        # 8. 主角消耗品槽位快照
+        pov_slots = self._vehicle_consumables.get(self.player_vehicle_id)
+        if pov_slots and self.player_vehicle_id in self.ships:
+            if any(not s.metadata_resolved for s in pov_slots):
+                self._refresh_vehicle_consumable_meta(self.player_vehicle_id, clock=clock)
+        self_cons_list: list[ConsumableSlotState] = []
+        if pov_slots:
+            for slot in pov_slots:
+                self._advance_consumable_slot(slot, clock)
+                if slot.state in (
+                    CONSUMABLE_STATE_AT_WORK,
+                    CONSUMABLE_STATE_RELOAD,
+                    CONSUMABLE_STATE_PREPARATION,
+                ):
+                    total_dur = max(0.0, slot.state_duration)
+                    rem = max(0.0, slot.state_end_clock - clock)
+                    time_left = min(total_dur, rem) if total_dur > 0.0 else rem
+                else:
+                    time_left = 0.0
+                    total_dur = 0.0
+                self_cons_list.append(
+                    ConsumableSlotState(
+                        consumable_type_id=slot.consumable_type_id,
+                        consumable_type=slot.consumable_type,
+                        icon_key=slot.icon_key,
+                        state=slot.state,
+                        num_uses_left=slot.num_uses_left,
+                        is_enabled=slot.is_enabled,
+                        time_left=time_left,
+                        total_duration=total_dur,
+                    )
+                )
+        self_consumables = tuple(self_cons_list)
+        self_damage_dealt, self_damage_taken = self._snapshot_damage_tables()
+
         frame = BattleFrame(
             frame_index=len(self.frames),
             clock=clock,
@@ -1250,6 +2012,10 @@ class BattleStateMachine:
                 kills=self.self_kills,
             ),
             fighter_wards=ward_snaps,
+            self_ribbons=self_ribbons,
+            self_consumables=self_consumables,
+            self_damage_dealt=self_damage_dealt,
+            self_damage_taken=self_damage_taken,
         )
         self.frames.append(frame)
         self._last_snapshot_clock = clock
@@ -1441,6 +2207,10 @@ class BattleStateMachine:
         return "平局"
 
     def build_timeline(self, extra_diagnostics: dict[str, Any] | None = None) -> BattleTimeline:
+        if self._pov_death_pending_reconcile:
+            self._reconcile_incoming_damage(self._pov_death_clock, killer_vid=self._pov_killer_vid)
+            self._pov_death_pending_reconcile = False
+        self._reconcile_incoming_damage(self._max_valid_clock, killer_vid=0)
         # 若主视角在战斗结束前退出，补发退出前的最后一帧状态，避免丢失退出前最后数秒的关键事件
         if (
             not self._battle_ended
@@ -1450,6 +2220,15 @@ class BattleStateMachine:
             self._emit_frame(self._max_valid_clock)
         if not self.frames and self.ships:
             self._emit_frame(self._max_valid_clock)
+        elif self.frames and not self._battle_ended:
+            final_dealt, final_taken = self._snapshot_damage_tables()
+            last_f = self.frames[-1]
+            if last_f.self_damage_dealt != final_dealt or last_f.self_damage_taken != final_taken:
+                self.frames[-1] = replace(
+                    last_f,
+                    self_damage_dealt=final_dealt,
+                    self_damage_taken=final_taken,
+                )
         smoothed_frames = self._apply_smooth_plane_interpolation()
         smoothed_frames = self._apply_smooth_ship_interpolation(smoothed_frames)
 
@@ -1463,6 +2242,9 @@ class BattleStateMachine:
             effective_win = self.post_battle_win_team
             result_zh = "回放结束"
             post_battle_result_zh = self._winner_team_to_result_zh(self.post_battle_win_team)
+
+        own_ship = self.ships.get(self.player_vehicle_id)
+        pov_hp_lost = round(own_ship.hp_lost, 1) if own_ship is not None else 0.0
 
         diag: dict[str, Any] = {
             "total_frames": len(self.frames),
@@ -1480,6 +2262,7 @@ class BattleStateMachine:
             "total_kills": len(self.kills),
             "total_chat_messages": len(self.chat_messages),
             "capture_zone_count": sum(1 for z in self.zones.values() if z.is_control_point),
+            "pov_hp_lost": pov_hp_lost,
             "unknown_packet_counts": dict(self.unknown_packet_counts),
         }
         if extra_diagnostics:

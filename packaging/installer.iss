@@ -1,8 +1,8 @@
 ﻿; WoWs-Mini-Relpay-Ru Inno Setup 6 安装包脚本（长期维护）
-; 用法: ISCC.exe /DMyAppVersion=0.2.2 /DMyDistDir=..\dist\WoWs-Mini-Relpay-Ru /DMyOutputDir=..\dist packaging\installer.iss
+; 用法: ISCC.exe /DMyAppVersion=0.2.3 /DMyDistDir=..\dist\WoWs-Mini-Relpay-Ru /DMyOutputDir=..\dist packaging\installer.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.2.3"
 #endif
 #ifndef MyDistDir
   #define MyDistDir "..\dist\WoWs-Mini-Relpay-Ru"

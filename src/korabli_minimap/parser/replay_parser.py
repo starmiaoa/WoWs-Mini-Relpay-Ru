@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
+import pickle
 import struct
 import zlib
 from pathlib import Path
@@ -38,6 +41,80 @@ def _safe_int(val: Any, default: int = 0) -> int:
         except (ValueError, TypeError):
             return default
     return default
+
+
+def _decode_ship_config_params_ids(raw_ext: Any) -> tuple[int, ...]:
+    """从 0x1d 名单的 shipConfigDump (msgpack.ExtType) 解码已装备的 GameParams ID 列表。
+
+    俄服格式为 ASCII base64 编码的小端 uint32 数组：[version, ship_params_id, body_len, ...]，
+    其中所有有效 GameParams ID（消耗品/升级品/信号旗/船体组件等）均为 > 1_000_000_000 的无符号整数。
+    """
+    if isinstance(raw_ext, msgpack.ExtType):
+        raw = raw_ext.data
+    elif isinstance(raw_ext, (bytes, bytearray)):
+        raw = bytes(raw_ext)
+    else:
+        return ()
+    if not raw:
+        return ()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception:
+        return ()
+    if len(decoded) < 4 or (len(decoded) % 4) != 0:
+        return ()
+    count = len(decoded) // 4
+    vals = struct.unpack(f"<{count}I", decoded)
+    # 若头部符合 [version, ship_params_id, body_len] 结构，跳过前 3 个头部字段仅提取已装备项
+    body = vals[3:] if (count >= 3 and vals[2] == count - 3) else vals
+    return tuple(dict.fromkeys(v for v in body if v > 1_000_000_000))
+
+
+class _RestrictedConsumablesUnpickler(pickle.Unpickler):
+    """受限 Pickle 反序列化器：禁止加载任何模块/类，仅允许 list/tuple/标量等基础 opcode。"""
+
+    def find_class(self, module: str, name: str) -> Any:
+        raise pickle.UnpicklingError(f"禁止反序列化外部类: {module}.{name}")
+
+
+def _decode_consumables_blob(blob: Any) -> list[tuple[int, int, int, bool, float]] | None:
+    """安全解码 Vehicle.setConsumables(BLOB) 的 base64 编码受限 pickle 数据。
+
+    返回标准化槽位列表: [(consumable_type_id, state, num_uses_left, is_enabled, time_passed), ...]。
+    兼容普通 4 元组及烟雾(type=7) 5 元组格式；解码失败返回 None。
+    """
+    if isinstance(blob, str):
+        raw_b64 = blob.encode("ascii", errors="ignore")
+    elif isinstance(blob, (bytes, bytearray)):
+        raw_b64 = bytes(blob)
+    else:
+        return None
+    if not raw_b64:
+        return None
+    try:
+        raw_pickle = base64.b64decode(raw_b64, validate=True)
+        obj = _RestrictedConsumablesUnpickler(io.BytesIO(raw_pickle)).load()
+    except Exception:
+        return None
+    if not isinstance(obj, (list, tuple)):
+        return None
+    out: list[tuple[int, int, int, bool, float]] = []
+    for item in obj:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        cid_raw, info = item
+        if not isinstance(info, (list, tuple)) or len(info) < 4:
+            continue
+        try:
+            cid = int(cid_raw)
+            state = int(info[0])
+            num_uses_left = int(info[1])
+            is_enabled = bool(info[2])
+            time_passed = float(info[3])
+        except (TypeError, ValueError):
+            continue
+        out.append((cid, state, num_uses_left, is_enabled, time_passed))
+    return out
 
 
 def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
@@ -128,6 +205,8 @@ def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
         chat_key = (dogtag_key + 4) if dogtag_key is not None else 15
         chat_sender_id = _safe_int(kv.get(chat_key), 0) or _safe_int(kv.get(15), 0)
 
+        equipped_params_ids = _decode_ship_config_params_ids(kv.get(ext_key))
+
         players.append(
             {
                 "account_db_id": _safe_int(kv.get(0), 0),
@@ -140,6 +219,7 @@ def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
                 "vehicle_id": vehicle_id,
                 "ship_params_id": ship_params_id,
                 "team_id": team_id,
+                "equipped_params_ids": equipped_params_ids,
             }
         )
     return players
@@ -201,6 +281,34 @@ def _decode_damage_stat_blob(blob: Any) -> dict[Any, Any] | None:
         obj = msgpack.unpackb(dec, raw=False, strict_map_key=False, use_list=False)
         if isinstance(obj, dict):
             return obj
+    except Exception:
+        pass
+    return None
+
+
+def _decode_victim_damage_blob(blob: Any) -> dict[int, float] | None:
+    """安全解码 Avatar.receiveDamageStat 第 2 参数 msgPackVictimIdToDamage (BLOB)。"""
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        return None
+    try:
+        dec = zlib.decompress(blob)
+    except Exception:
+        dec = bytes(blob)
+    try:
+        obj = msgpack.unpackb(dec, raw=False, strict_map_key=False)
+        if isinstance(obj, dict):
+            out: dict[int, float] = {}
+            for k, v in obj.items():
+                if isinstance(k, bool) or isinstance(v, bool) or k is None or v is None:
+                    continue
+                try:
+                    vid = int(k)
+                    val = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if vid > 0:
+                    out[vid] = val
+            return out
     except Exception:
         pass
     return None
@@ -300,6 +408,12 @@ def parse_replay(
                     sm.on_zone_create(eid, x, z, state)
                 elif ed.name == "BattleLogic":
                     sm.on_battle_logic_sync(state, clk, time_left_changed=False)
+                elif ed.name == "Avatar":
+                    pvs = state.get("privateVehicleState")
+                    if isinstance(pvs, dict):
+                        ribbons_list = pvs.get("ribbons")
+                        if isinstance(ribbons_list, list):
+                            sm.on_ribbons_sync(ribbons_list, clk)
 
         elif pt == pmap.entity_leave and len(pl) >= 4:
             (eid,) = struct.unpack_from("<I", pl, 0)
@@ -348,6 +462,10 @@ def parse_replay(
                 sm.on_zone_state_sync(eid, st)
             elif ed.name == "BattleLogic":
                 sm.on_battle_logic_sync(st, clk, time_left_changed=(prop.name == "timeLeft"))
+            elif ed.name == "Avatar" and prop.name == "privateVehicleState" and isinstance(val, dict):
+                ribbons_list = val.get("ribbons")
+                if isinstance(ribbons_list, list):
+                    sm.on_ribbons_sync(ribbons_list, clk)
 
         elif pt == pmap.nested_property and len(pl) >= 9:
             eid, is_slice, dlen = struct.unpack_from("<IBI", pl, 0)
@@ -371,6 +489,14 @@ def parse_replay(
                 sm.on_zone_state_sync(eid, st)
             elif ed.name == "BattleLogic":
                 sm.on_battle_logic_sync(st, clk, time_left_changed=False)
+            elif ed.name == "Avatar" and (
+                path_str == "privateVehicleState" or path_str.startswith("privateVehicleState.ribbons")
+            ):
+                pvs = st.get("privateVehicleState")
+                if isinstance(pvs, dict):
+                    ribbons_list = pvs.get("ribbons")
+                    if isinstance(ribbons_list, list):
+                        sm.on_ribbons_sync(ribbons_list, clk)
 
         elif pt == pmap.entity_method and len(pl) >= 12:
             eid, mid, dlen = struct.unpack_from("<III", pl, 0)
@@ -389,6 +515,7 @@ def parse_replay(
                     "updateMinimapVisionInfo",
                     "receiveVehicleDeath",
                     "receiveDamageStat",
+                    "receiveShellInfo",
                     "receiveArtilleryShots",
                     "receiveTorpedoes",
                     "receiveTorpedoDirection",
@@ -417,6 +544,16 @@ def parse_replay(
                     dmg_dict = _decode_damage_stat_blob(args[0])
                     if dmg_dict:
                         sm.on_damage_stat(dmg_dict)
+                    if len(args) >= 2:
+                        victim_dmg_dict = _decode_victim_damage_blob(args[1])
+                        if victim_dmg_dict:
+                            sm.on_victim_damage_stat(victim_dmg_dict)
+                elif mname == "receiveShellInfo" and len(args) >= 5:
+                    flags = int(args[1])
+                    if (flags & 1) != 0:
+                        raw_dmg = int(args[4])
+                        if raw_dmg > 0:
+                            sm.on_incoming_shell_info(int(args[3]), float(raw_dmg), clk)
                 elif mname == "receiveArtilleryShots" and len(args) >= 1:
                     sm.on_artillery_shots(args[0], clk)
                 elif mname == "receiveTorpedoes" and len(args) >= 1:
@@ -459,13 +596,41 @@ def parse_replay(
                 elif mname == "onBattleEnd":
                     sm.on_battle_end(clk)
 
-            elif ed.name == "Vehicle" and mname == "consumableUsed":
+            elif ed.name == "Vehicle" and mname in {
+                "setConsumables",
+                "consumableUsed",
+                "onConsumableInterrupted",
+                "changeConsumablesCount",
+                "setUnlimitedConsumables",
+                "setNullifiedConsumables",
+                "receiveDamagesOnShip",
+            }:
                 try:
                     args = method.decode_args(pl[12 : 12 + dlen])
-                    if len(args) >= 2:
-                        sm.on_consumable_used(eid, int(args[0]), float(args[1]), clk)
                 except Exception:
                     method_errors += 1
+                    continue
+
+                if mname == "setConsumables" and len(args) >= 1:
+                    parsed_slots = _decode_consumables_blob(args[0])
+                    if parsed_slots is not None:
+                        sm.on_set_consumables(eid, parsed_slots, clk)
+                elif mname == "consumableUsed" and len(args) >= 2:
+                    sm.on_consumable_used(eid, int(args[0]), float(args[1]), clk)
+                elif mname == "onConsumableInterrupted" and len(args) >= 1:
+                    sm.on_consumable_interrupted(eid, int(args[0]), clk)
+                elif mname == "changeConsumablesCount" and len(args) >= 2:
+                    cids = [int(x) for x in (args[0] or [])]
+                    sm.on_change_consumables_count(eid, cids, int(args[1]), clk)
+                elif mname == "setUnlimitedConsumables" and len(args) >= 1:
+                    cids = [int(x) for x in (args[0] or [])]
+                    sm.on_set_unlimited_consumables(eid, cids, clk)
+                elif mname == "setNullifiedConsumables" and len(args) >= 1:
+                    cids = [int(x) for x in (args[0] or [])]
+                    sm.on_set_nullified_consumables(eid, cids, clk)
+                elif mname == "receiveDamagesOnShip" and len(args) >= 1:
+                    if isinstance(args[0], list):
+                        sm.on_vehicle_damages_on_ship(eid, args[0], clk)
 
         else:
             # 忽略纯客户端摄像机/FPS/心跳包，未知包静默计数告警不中断

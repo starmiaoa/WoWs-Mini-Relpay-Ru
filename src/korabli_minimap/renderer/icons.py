@@ -8,6 +8,8 @@ r"""官方原版《战舰世界》(俄服 gui.idx) 舰种、灭点、沉没、�
 - 侧边栏 & 击杀播报舰种: icons/hud_ship_svg/{species}.svg（官方水平单/双斜杠原版外形）
 - 击杀武器图标: icons/frag/icon_frag_*.png
 - 伤害统计图标: icons/damage_widget/icon_counter_*.png
+- 战斗勋带图标: icons/ribbons/{main_name}.png
+- 主角消耗品图标: icons/consumables/consumable_{icon_key}_0.png / _empty_0.png
 
 当处于无客户端缓存的纯单元测试环境时，内置与官方 SVG 几何完全一致的矢量兜底绘制。
 """
@@ -17,7 +19,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 
 from .svg_raster import rasterize_svg
 
@@ -61,6 +63,33 @@ DEATH_ID_TO_FRAG_ICON = {
     28: "icon_frag_depthbomb.png",
 }
 
+CONSUMABLE_TYPE_TO_DEFAULT_ICON: dict[str, tuple[str, ...]] = {
+    "crashCrew": ("PCY009_CrashCrewPremium", "PCY001_CrashCrew"),
+    "regenCrew": ("PCY010_RegenCrewPremium", "PCY002_RegenCrew"),
+    "airDefenseDisp": ("PCY011_AirDefenseDispPremium", "PCY003_AirDefenseDisp"),
+    "fighter": ("PCY012_FighterPremium", "PCY004_Fighter"),
+    "scout": ("PCY013_SpotterPremium", "PCY005_Spotter"),
+    "smokeGenerator": ("PCY014_SmokeGeneratorPremium", "PCY006_SmokeGenerator"),
+    "speedBoosters": ("PCY015_SpeedBoosterPremium", "PCY007_SpeedBooster"),
+    "sonar": ("PCY016_SonarSearchPremium", "PCY008_SonarSearch"),
+    "torpedoReloader": ("PCY018_TorpedoReloaderPremium", "PCY017_TorpedoReloader"),
+    "rls": ("PCY020_RLSSearchPremium", "PCY019_RLSSearch"),
+    "artilleryBoosters": ("PCY022_ArtilleryBoosterPremium", "PCY021_ArtilleryBooster"),
+    "healForsage": ("PCY034_ForsageBooster",),
+    "callFighters": ("PCY035_CallFighters",),
+    "regenerateHealth": ("PCY036_RegenerateHealth",),
+    "depthCharges": ("PCY044_DepthCharges",),
+    "hydrophone": ("PCY045_Hydrophone",),
+    "fastRudders": ("PCY046_FastDeepRudders",),
+    "subsEnergyFreeze": ("PCY047_SubmarineEnergyFreeze",),
+    "submarineLocator": ("PCY048_SubmarineLocator",),
+    "planeSmokeGenerator": ("PCY049_PlaneSmokeGenerator",),
+    "vampireDamage": ("PCY051_VampireDamage",),
+    "shield": ("PCY052_Shield",),
+    "supportBuoy": ("PCY053_SupportBuoy",),
+    "massHeal": ("PCY054_MassHeal",),
+}
+
 
 class GameIconFactory:
     """加载并缓存俄服客户端原版官方图标。"""
@@ -74,6 +103,8 @@ class GameIconFactory:
         self._plane_cache: dict[tuple[str, tuple[int, int, int, int], bool, int, int], Image.Image] = {}
         self._frag_cache: dict[tuple[int, int], Image.Image | None] = {}
         self._counter_cache: dict[tuple[str, int], Image.Image | None] = {}
+        self._ribbon_cache: dict[tuple[str, int, int], Image.Image] = {}
+        self._consumable_cache: dict[tuple[str, str, int, bool], Image.Image] = {}
 
     def clone(self) -> GameIconFactory:
         """创建共享已预热不可变图标贴图、但缓存字典独立的线程安全副本。"""
@@ -85,6 +116,8 @@ class GameIconFactory:
         copy_obj._plane_cache = dict(self._plane_cache)
         copy_obj._frag_cache = dict(self._frag_cache)
         copy_obj._counter_cache = dict(self._counter_cache)
+        copy_obj._ribbon_cache = dict(self._ribbon_cache)
+        copy_obj._consumable_cache = dict(self._consumable_cache)
         return copy_obj
 
     # ------------------------------------------------------------------
@@ -382,6 +415,209 @@ class GameIconFactory:
 
         self._counter_cache[key] = img
         return img
+
+    # ------------------------------------------------------------------
+    # 5. 官方战斗勋带图标 (icons/ribbons/*.png) 与主角消耗品图标 (icons/consumables/*.png)
+    # ------------------------------------------------------------------
+
+    def get_ribbon_icon(self, main_name: str, max_w: int = 72, max_h: int = 30) -> Image.Image:
+        """加载并等比缩放官方战斗主勋带图标；缺失资产或未来未知勋带使用确定性条纹徽章兜底。"""
+        norm = (main_name or "").strip().lower()
+        key = (norm, max_w, max_h)
+        cached = self._ribbon_cache.get(key)
+        if cached is not None:
+            return cached
+
+        img: Image.Image | None = None
+        if self.icons_dir and self.icons_dir.is_dir() and norm:
+            rdir = self.icons_dir / "ribbons"
+            cands = [rdir / f"{norm}.png"]
+            if not norm.startswith("ribbon_"):
+                cands.append(rdir / f"ribbon_{norm}.png")
+            for cand in cands:
+                if cand.is_file():
+                    with Image.open(cand) as src:
+                        raw = src.convert("RGBA")
+                    scale = min(max_w / max(1, raw.width), max_h / max(1, raw.height))
+                    tw = max(1, round(raw.width * scale))
+                    th = max(1, round(raw.height * scale))
+                    img = raw.resize((tw, th), resample=Image.Resampling.LANCZOS)
+                    break
+
+        if img is None:
+            img = self._fallback_ribbon_icon(norm, max_w, max_h)
+
+        self._ribbon_cache[key] = img
+        return img
+
+    @staticmethod
+    def _fallback_ribbon_icon(norm_name: str, max_w: int, max_h: int) -> Image.Image:
+        """无客户端缓存或未知勋带时的深蓝金条纹战术勋带兜底绘制。"""
+        w = max(16, int(max_w))
+        h = max(10, int(max_h))
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+
+        # 按勋带语义微调主色与条纹色
+        if any(tok in norm_name for tok in ("burn", "citadel", "frag", "bomb", "rocket")):
+            bg = (54, 24, 28, 238)
+            stripe = (232, 148, 72, 228)
+        elif any(tok in norm_name for tok in ("flood", "torpedo", "acoustic", "wave")):
+            bg = (18, 44, 62, 238)
+            stripe = (92, 214, 242, 228)
+        elif any(tok in norm_name for tok in ("help", "victory", "supported", "shield")):
+            bg = (18, 50, 44, 238)
+            stripe = (94, 218, 187, 228)
+        else:
+            bg = (22, 36, 58, 238)
+            stripe = (218, 168, 72, 228)
+
+        border = (218, 168, 72, 215)
+        d.rectangle([0, 0, w - 1, h - 1], fill=bg, outline=border, width=1)
+
+        # 左右对称竖向条纹 + 中心棱形战术徽记
+        sw = max(2, round(w * 0.08))
+        pad_x = max(4, round(w * 0.14))
+        d.rectangle([pad_x, 2, pad_x + sw, h - 3], fill=stripe)
+        d.rectangle([w - 1 - pad_x - sw, 2, w - 1 - pad_x, h - 3], fill=stripe)
+
+        cx = (w - 1) / 2.0
+        cy = (h - 1) / 2.0
+        rx = max(3.0, min(w * 0.12, h * 0.28))
+        ry = max(3.0, h * 0.26)
+        d.polygon(
+            [(cx, cy - ry), (cx + rx, cy), (cx, cy + ry), (cx - rx, cy)],
+            fill=(244, 246, 250, 235),
+        )
+        return img
+
+    def get_consumable_icon(
+        self,
+        icon_key: str,
+        consumable_type: str = "",
+        size: int = 48,
+        empty: bool = False,
+    ) -> Image.Image:
+        """加载并居中缩放官方消耗品图标；支持空弹药灰化与无资产矢量兜底。"""
+        key = (icon_key, consumable_type, size, empty)
+        cached = self._consumable_cache.get(key)
+        if cached is not None:
+            return cached
+
+        raw: Image.Image | None = None
+        needs_dim = False
+
+        if self.icons_dir and self.icons_dir.is_dir():
+            cdir = self.icons_dir / "consumables"
+            if cdir.is_dir():
+                search_keys: list[str] = []
+                if icon_key:
+                    search_keys.append(icon_key)
+                for fb_key in CONSUMABLE_TYPE_TO_DEFAULT_ICON.get(consumable_type, ()):
+                    if fb_key not in search_keys:
+                        search_keys.append(fb_key)
+
+                for sk in search_keys:
+                    if empty:
+                        cand_empty = cdir / f"consumable_{sk}_empty_0.png"
+                        if cand_empty.is_file():
+                            with Image.open(cand_empty) as src:
+                                raw = src.convert("RGBA")
+                            needs_dim = False
+                            break
+                    cand_norm = cdir / f"consumable_{sk}_0.png"
+                    if cand_norm.is_file():
+                        with Image.open(cand_norm) as src:
+                            raw = src.convert("RGBA")
+                        needs_dim = empty
+                        break
+
+        if raw is not None:
+            if raw.width == size and raw.height == size:
+                img = raw
+            else:
+                scale = min(size / max(1, raw.width), size / max(1, raw.height))
+                tw = max(1, round(raw.width * scale))
+                th = max(1, round(raw.height * scale))
+                scaled = raw.resize((tw, th), resample=Image.Resampling.LANCZOS)
+                if tw == size and th == size:
+                    img = scaled
+                else:
+                    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                    img.paste(scaled, ((size - tw) // 2, (size - th) // 2), scaled)
+            if needs_dim:
+                img = self._dim_empty_rgba(img)
+        else:
+            img = self._fallback_consumable_icon(consumable_type, size, empty)
+
+        self._consumable_cache[key] = img
+        return img
+
+    @staticmethod
+    def _dim_empty_rgba(img: Image.Image) -> Image.Image:
+        """纯 Pillow 将消耗品图标降饱和、压暗并降低透明度以表达无剩余次数状态。"""
+        rgb = img.convert("RGB")
+        rgb = ImageEnhance.Color(rgb).enhance(0.15)
+        rgb = ImageEnhance.Brightness(rgb).enhance(0.55)
+        alpha = img.getchannel("A").point(lambda a: int(round(a * 0.65)))
+        out = rgb.convert("RGBA")
+        out.putalpha(alpha)
+        return out
+
+    @staticmethod
+    def _fallback_consumable_icon(consumable_type: str, size: int, empty: bool) -> Image.Image:
+        """无客户端缓存时的圆角方框/棱形战术消耗品兜底图标。"""
+        sz = max(16, int(size))
+        ss = 2
+        w = h = sz * ss
+        tmp = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(tmp)
+
+        if empty:
+            tint = (116, 122, 132, 165)
+            bg = (22, 25, 30, 145)
+        elif consumable_type in ("regenCrew", "regenerateHealth", "massHeal", "vampireDamage"):
+            tint = (94, 218, 187, 238)
+            bg = (16, 46, 42, 210)
+        elif consumable_type in ("sonar", "rls", "hydrophone", "submarineLocator", "scout", "fighter", "callFighters"):
+            tint = (92, 224, 255, 238)
+            bg = (16, 38, 52, 210)
+        elif consumable_type in (
+            "crashCrew",
+            "speedBoosters",
+            "healForsage",
+            "artilleryBoosters",
+            "torpedoReloader",
+            "airDefenseDisp",
+        ):
+            tint = (238, 184, 76, 238)
+            bg = (46, 36, 18, 210)
+        else:
+            tint = (176, 204, 228, 232)
+            bg = (24, 34, 46, 210)
+
+        pad = round(w * 0.10)
+        rad = max(4, round(w * 0.16))
+        d.rounded_rectangle([pad, pad, w - pad, h - pad], radius=rad, fill=bg, outline=tint, width=max(2, ss))
+
+        cx = w * 0.5
+        cy = h * 0.5
+        r = w * 0.23
+        if consumable_type in ("regenCrew", "regenerateHealth", "massHeal"):
+            # 维修小组：十字徽记
+            arm = max(3, round(w * 0.08))
+            d.rectangle([cx - arm, cy - r, cx + arm, cy + r], fill=tint)
+            d.rectangle([cx - r, cy - arm, cx + r, cy + arm], fill=tint)
+        elif consumable_type in ("sonar", "rls", "hydrophone", "submarineLocator"):
+            # 探测类：双同心环
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=tint, width=max(2, ss))
+            r2 = r * 0.45
+            d.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], fill=tint)
+        else:
+            # 通用：战术棱形
+            d.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], fill=tint)
+
+        return tmp.resize((sz, sz), resample=Image.Resampling.LANCZOS)
 
 
 # 向后兼容别名

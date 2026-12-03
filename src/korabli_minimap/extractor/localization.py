@@ -182,6 +182,38 @@ def load_localization(client: KorabliClientInfo) -> LocalizationBundle:
 
     _scan_mkmod_dir(client.lk_mods_dir, bundle.zh_catalog, bundle.sources, bundle.font_candidates)
 
+    # 3. 历史旧 build 目录同步时，汉化 mod 通常只安装在最新 build 的 mods 目录中；
+    #    若当前 build 未检出中文词库，则按 build 号从新到旧回退扫描同客户端其他 bin/<build>/mods 目录
+    if not bundle.zh_catalog:
+        bin_root = client.game_dir / "bin"
+        if bin_root.is_dir():
+            sibling_builds = sorted(
+                (p for p in bin_root.iterdir() if p.is_dir() and p.name.isdigit() and p.name != client.build),
+                key=lambda p: int(p.name),
+                reverse=True,
+            )
+            for sib in sibling_builds:
+                _scan_mkmod_dir(sib / "mods", bundle.zh_catalog, bundle.sources, bundle.font_candidates)
+                if not bundle.zh_catalog:
+                    sib_loose = sib / "res_mods" / "texts" / "ru" / "LC_MESSAGES" / "global.mo"
+                    if sib_loose.is_file():
+                        raw = sib_loose.read_bytes()
+                        parsed = _parse_mo_bytes(raw)
+                        sample_text = "".join(list(parsed.values())[:200])
+                        if any("\u4e00" <= ch <= "\u9fff" for ch in sample_text):
+                            bundle.zh_catalog.update(parsed)
+                            bundle.sources.append(
+                                LocalizationSource(
+                                    kind="res_mods",
+                                    path=str(sib_loose),
+                                    inner_path="texts/ru/LC_MESSAGES/global.mo",
+                                    sha256=hashlib.sha256(raw).hexdigest(),
+                                    key_count=len(parsed),
+                                )
+                            )
+                if bundle.zh_catalog:
+                    break
+
     return bundle
 
 

@@ -26,6 +26,9 @@ A minimap replay renderer built specifically for the Russian **Mir Korabley (Les
 ## Compatibility & Highlights
 
 - **Full Mir Korabley `26.11.1` / `26.12.0` compatibility**: Uses structural-anchor `0x1D` roster parsing that is resilient to field shifts in future game patches.
+- **Unified POV status, consumables & ribbons panel**: Bottom-left panel features a full-height three-tier colored HP bar header (displaying your ship name and live HP) seamlessly flowing into core battle stats, a POV consumables bar (official icons, hotkeys, remaining charges, active countdown, and cooldown progress), and official main ribbon counters.
+- **Real-time bidirectional damage breakdown**: Bottom-right two-column panel tracks damage dealt to each target and damage taken from each ship in real time (ranked per ship with total engaged ships and cumulative damage; independently toggleable in the GUI **Advanced** tab or via CLI).
+- **Accurate per-ship Radar/Hydro rings & crisper minimap names**: Automatically draws Radar/Hydro detection rings using ship- and variant-specific radii, and renders minimap ship names in clean, stroke-free solid colors for higher readability.
 - **Accurate early-exit replay handling**: Detects when the POV player left before the battle concluded, showing a neutral **"REPLAY ENDED"** banner with the exit-time score (plus the official post-battle outcome in the subtitle if recorded in Block 1) instead of guessing Victory/Defeat from mid-battle points.
 
 ---

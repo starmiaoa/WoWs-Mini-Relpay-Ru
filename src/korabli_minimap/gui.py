@@ -825,6 +825,18 @@ class ReplayRowDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def _is_version_assets_complete(data_dir: Path, short_version: str) -> bool:
+    """检查指定版本缓存是否包含最新完整资产（飞机、勋带/消耗品目录与官方图标）。"""
+    ver_dir = Path(data_dir) / "versions" / short_version
+    return (
+        (ver_dir / "manifest.json").is_file()
+        and (ver_dir / "aircrafts.json").is_file()
+        and (ver_dir / "consumable_catalog.json").is_file()
+        and (ver_dir / "icons" / "ribbons").is_dir()
+        and (ver_dir / "icons" / "consumables").is_dir()
+    )
+
+
 class AutoSyncWorker(QThread):
     """后台静默/手动同步俄服客户端数据。"""
 
@@ -917,8 +929,7 @@ class BatchRenderWorker(QThread):
             if not raw_ver:
                 return
             short_ver = normalize_short_version(raw_ver)
-            ac_ready = (self.data_dir / "versions" / short_ver / "aircrafts.json").is_file()
-            if short_ver in synced and ac_ready:
+            if short_ver in synced and _is_version_assets_complete(self.data_dir, short_ver):
                 return
             cinfo = locate_client(self.selected_game_dir)
             if cinfo.short_version == short_ver:
@@ -1185,6 +1196,9 @@ class MainWindow(QMainWindow):
                 "show_consumable_rings": self.chk_rings.isChecked(),
                 "show_dead_markers": self.chk_dead.isChecked(),
                 "show_grid": self.chk_grid.isChecked(),
+                "show_ribbons": self.chk_ribbons.isChecked(),
+                "show_consumables": self.chk_consumables.isChecked(),
+                "show_damage_log": self.chk_damage_log.isChecked(),
                 "export_keyframes": self.chk_keyframes.isChecked(),
                 "end_banner_seconds": self.banner_sec_spin.value(),
             }
@@ -1560,13 +1574,17 @@ class MainWindow(QMainWindow):
         self.chk_rings = SmoothCheckBox()
         self.chk_dead = SmoothCheckBox()
         self.chk_grid = SmoothCheckBox()
+        self.chk_ribbons = SmoothCheckBox()
+        self.chk_consumables = SmoothCheckBox()
+        self.chk_damage_log = SmoothCheckBox()
 
         for i, chk in enumerate(
             [
                 self.chk_smoke, self.chk_unspotted, self.chk_spotted,
                 self.chk_mini_hp, self.chk_chat, self.chk_shells,
                 self.chk_torps, self.chk_planes, self.chk_rings,
-                self.chk_dead, self.chk_grid,
+                self.chk_dead, self.chk_grid, self.chk_ribbons,
+                self.chk_consumables, self.chk_damage_log,
             ]
         ):
             chk.setChecked(True)
@@ -1989,6 +2007,9 @@ class MainWindow(QMainWindow):
         self.chk_rings.setText(self._t("chk_rings"))
         self.chk_dead.setText(self._t("chk_dead"))
         self.chk_grid.setText(self._t("chk_grid"))
+        self.chk_ribbons.setText(self._t("chk_ribbons"))
+        self.chk_consumables.setText(self._t("chk_consumables"))
+        self.chk_damage_log.setText(self._t("chk_damage_log"))
         self.lbl_adv_extra.setText(self._t("adv_extra_title"))
         self.chk_keyframes.setText(self._t("chk_keyframes"))
         self.lbl_banner_sec.setText(self._t("label_banner_sec"))
@@ -2079,6 +2100,9 @@ class MainWindow(QMainWindow):
         self.chk_rings.setChecked(bool(self.settings.get("show_consumable_rings", True)))
         self.chk_dead.setChecked(bool(self.settings.get("show_dead_markers", True)))
         self.chk_grid.setChecked(bool(self.settings.get("show_grid", True)))
+        self.chk_ribbons.setChecked(bool(self.settings.get("show_ribbons", True)))
+        self.chk_consumables.setChecked(bool(self.settings.get("show_consumables", True)))
+        self.chk_damage_log.setChecked(bool(self.settings.get("show_damage_log", True)))
         self.chk_keyframes.setChecked(bool(self.settings.get("export_keyframes", False)))
         self.banner_sec_spin.setValue(float(self.settings.get("end_banner_seconds", 2.5)))
 
@@ -2086,7 +2110,8 @@ class MainWindow(QMainWindow):
         for chk in (
             self.chk_smoke, self.chk_unspotted, self.chk_spotted, self.chk_mini_hp,
             self.chk_chat, self.chk_shells, self.chk_torps, self.chk_planes,
-            self.chk_rings, self.chk_dead, self.chk_grid,
+            self.chk_rings, self.chk_dead, self.chk_grid, self.chk_ribbons,
+            self.chk_consumables, self.chk_damage_log,
         ):
             chk.setChecked(True)
         self.chk_keyframes.setChecked(False)
@@ -2426,13 +2451,19 @@ class MainWindow(QMainWindow):
 
         synced = set(list_synced_versions(self.data_dir))
         matched = next((c for c in self.discovered_clients if str(c.game_dir).lower() == str(gdir).lower()), None)
-        if matched and matched.short_version in synced:
+        if matched and matched.short_version in synced and _is_version_assets_complete(self.data_dir, matched.short_version):
             self._reload_store_cache(preferred_version=matched.short_version)
             self._sync_status_state = ("ready", matched.short_version)
             self._refresh_sync_pill_text()
         elif matched:
-            self._reload_store_cache()
+            self._reload_store_cache(
+                preferred_version=matched.short_version if matched.short_version in synced else None
+            )
             if self.enable_auto_sync:
+                if matched.short_version in synced:
+                    self._append_log(
+                        f"[AutoSync] Cached v{matched.short_version} missing ribbon/consumable assets; upgrading in background..."
+                    )
                 self._start_background_sync(i18n_only=False)
             else:
                 self._sync_status_state = ("wait", matched.short_version)
@@ -2758,6 +2789,9 @@ class MainWindow(QMainWindow):
             show_consumable_rings=self.chk_rings.isChecked(),
             show_dead_markers=self.chk_dead.isChecked(),
             show_grid=self.chk_grid.isChecked(),
+            show_ribbons=self.chk_ribbons.isChecked(),
+            show_consumables=self.chk_consumables.isChecked(),
+            show_damage_log=self.chk_damage_log.isChecked(),
         )
         self.progress_bar.setValue(0)
         self.lbl_prog_title.setText(self._t("prog_preparing", n=len(items)))

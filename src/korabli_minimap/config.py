@@ -203,6 +203,9 @@ class RenderConfig:
     show_dead_markers: bool = True
     show_grid: bool = True
     show_chat: bool = True
+    show_ribbons: bool = True
+    show_consumables: bool = True
+    show_damage_log: bool = True
 
     theme: ThemeColors = field(default_factory=ThemeColors)
     font_path: Path | None = None
