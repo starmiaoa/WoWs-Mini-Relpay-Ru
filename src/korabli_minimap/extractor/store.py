@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from ..i18n import (
     MODE_I18N,
     clean_english_ship_name,
     format_english_map_name,
+    format_unknown_ship,
     normalize_lang,
     to_traditional_zh,
 )
@@ -294,13 +296,13 @@ class VersionDataStore:
         ship = self.get_ship(ship_params_id)
         if ship:
             return self.get_ship_name_from_dict(ship, lang=lang, fallback=fallback)
-        return fallback or f"#{ship_params_id}"
+        return fallback or format_unknown_ship(ship_params_id, lang)
 
     def get_ship_name_zh(self, ship_params_id: int | str, fallback: str = "") -> str:
         ship = self.get_ship(ship_params_id)
         if ship:
             return ship.get("zh_name") or ship.get("ru_name") or ship.get("internal_name") or fallback
-        return fallback or f"未知战舰#{ship_params_id}"
+        return fallback or format_unknown_ship(ship_params_id, "zh_CN")
 
     def get_projectile(self, proj_id: int | str) -> dict[str, Any] | None:
         return self.projectiles.get(str(proj_id))
@@ -538,15 +540,34 @@ class VersionDataStore:
 
     def get_battle_type_name(self, game_type: str, lang: str = "zh_CN") -> str:
         code = normalize_lang(lang)
+        if code == "ru":
+            hit = self.localization.get("battle_types_ru", {}).get(game_type)
+            if hit and hit != game_type:
+                return hit
+            entry = BATTLE_TYPE_I18N.get(game_type)
+            if entry and entry.get("ru"):
+                return entry["ru"]
+            return hit or game_type
+        if code == "en":
+            entry = BATTLE_TYPE_I18N.get(game_type)
+            if entry and entry.get("en"):
+                return entry["en"]
+            cleaned = re.sub(r"([a-z])([A-Z])", r"\1 \2", game_type).replace("_", " ").strip()
+            return cleaned or game_type
         if code == "zh_CN":
             hit = self.localization.get("battle_types_zh", {}).get(game_type)
-            if hit:
+            if hit and hit != game_type:
                 return hit
+            entry = BATTLE_TYPE_I18N.get(game_type)
+            if entry and entry.get("zh_CN"):
+                return entry["zh_CN"]
+            return hit or game_type
+        # zh_TW
         entry = BATTLE_TYPE_I18N.get(game_type)
-        if entry:
-            return entry.get(code, entry["zh_CN"])
+        if entry and entry.get("zh_TW"):
+            return entry["zh_TW"]
         zh = self.localization.get("battle_types_zh", {}).get(game_type, game_type)
-        return to_traditional_zh(zh) if code == "zh_TW" else zh
+        return to_traditional_zh(zh)
 
     def get_battle_type_zh(self, game_type: str) -> str:
         return self.get_battle_type_name(game_type, lang="zh_CN")
@@ -557,17 +578,45 @@ class VersionDataStore:
         if code in ("zh_CN", "zh_TW"):
             zh = self.get_scenario_zh(scenario)
             return to_traditional_zh(zh) if code == "zh_TW" else zh
+        if code == "ru":
+            scenarios_ru = self.localization.get("scenarios_ru", {})
+            if key in scenarios_ru and scenarios_ru[key]:
+                return scenarios_ru[key]
+            modes_ru = self.localization.get("modes_ru", {})
+            prefix = key.split("_")[0]
+            if prefix in modes_ru and modes_ru[prefix]:
+                return modes_ru[prefix]
+            if "DOMINATION" in key:
+                return modes_ru.get("DOMINATION") or MODE_I18N["DOMINATION"]["ru"]
+            if "STANDARD" in key or "STANDART" in key:
+                return modes_ru.get("STANDART") or MODE_I18N["STANDART"]["ru"]
+            if "EPICENTER" in key:
+                return modes_ru.get("EPICENTER") or MODE_I18N["EPICENTER"]["ru"]
+            if "ARMS" in key:
+                return modes_ru.get("ARMS_RACE") or MODE_I18N["ARMS_RACE"]["ru"]
+            if "AIRSHIP" in key:
+                return modes_ru.get("AIRSHIP") or MODE_I18N["AIRSHIP"]["ru"]
+            if "CONVOY" in key:
+                return scenarios_ru.get("CONVOY") or "Конвой"
+            if "ASYMM" in key:
+                return scenarios_ru.get("ASYMMETRIC_BATTLE") or "Асимметричный бой"
+            return scenario.replace("_", " ").strip().title() or scenario
+        # en
         if "DOMINATION" in key:
-            return MODE_I18N["DOMINATION"][code]
+            return MODE_I18N["DOMINATION"]["en"]
         if "STANDARD" in key or "STANDART" in key:
-            return MODE_I18N["STANDART"][code]
+            return MODE_I18N["STANDART"]["en"]
         if "EPICENTER" in key:
-            return MODE_I18N["EPICENTER"][code]
+            return MODE_I18N["EPICENTER"]["en"]
         if "ARMS" in key:
-            return MODE_I18N["ARMS_RACE"][code]
+            return MODE_I18N["ARMS_RACE"]["en"]
         if "AIRSHIP" in key:
-            return MODE_I18N["AIRSHIP"][code]
-        return scenario.replace("_", " ").strip().title()
+            return MODE_I18N["AIRSHIP"]["en"]
+        if "CONVOY" in key:
+            return "Convoy"
+        if "ASYMM" in key:
+            return "Asymmetric Battle"
+        return scenario.replace("_", " ").strip().title() or scenario
 
     def get_scenario_zh(self, scenario: str) -> str:
         scenarios = self.localization.get("scenarios_zh", {})

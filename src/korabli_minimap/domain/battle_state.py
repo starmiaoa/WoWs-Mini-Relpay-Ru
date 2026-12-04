@@ -409,7 +409,7 @@ class BattleStateMachine:
                 level = 10
                 nation = ""
                 zh_name = _clean_internal_ship_name(fallback_raw) if fallback_raw else f"战舰#{params_id}"
-                ru_name = zh_name
+                ru_name = _clean_internal_ship_name(fallback_raw) if fallback_raw else ""
                 if max_hp <= 0:
                     max_hp = 50000
                 main_range = 20000.0
@@ -884,6 +884,7 @@ class BattleStateMachine:
             sender_ship_zh = m.zh_name
             sender_rel = m.relation
         else:
+            vid = None
             sender_name = "系统" if sender_id == 0 else f"玩家#{sender_id}"
             sender_clan = ""
             sender_ship_zh = ""

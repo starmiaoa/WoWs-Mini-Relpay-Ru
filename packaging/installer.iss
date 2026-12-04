@@ -53,12 +53,15 @@ VersionInfoCopyright=Copyright (c) 2026 {#MyAppPublisher}
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Default.isl,ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
 chinesesimplified.CreateDesktopIcon=创建桌面快捷方式(&D)
 chinesesimplified.LaunchAfterInstall=安装完成后立即启动 {#MyAppName}
+chinesetraditional.CreateDesktopIcon=建立桌面捷徑(&D)
+chinesetraditional.LaunchAfterInstall=安裝完成後立即啟動 {#MyAppName}
 english.CreateDesktopIcon=Create a &desktop shortcut
 english.LaunchAfterInstall=Launch {#MyAppName}
 russian.CreateDesktopIcon=Создать ярлык на &рабочем столе

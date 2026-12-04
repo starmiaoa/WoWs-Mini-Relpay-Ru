@@ -1,4 +1,4 @@
-"""俄服《战舰世界》小地图回放渲染工具中文命令行入口。"""
+"""俄服《战舰世界》小地图回放渲染工具多语言命令行入口。"""
 
 from __future__ import annotations
 
@@ -20,11 +20,49 @@ from .config import (
     RenderConfig,
 )
 from .extractor import list_synced_versions, sync_client_data
+from .i18n import (
+    detect_system_language,
+    normalize_lang,
+    tr,
+    translate_result_banner,
+)
 from .parser import parse_replay
 from .renderer import render_timeline_to_video
 
 
+def _detect_cli_lang(argv: list[str] | None = None) -> str:
+    """提前扫描命令行参数中的 --lang，决定帮助文本与终端输出语言（默认跟随系统）。"""
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    found: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--lang" and i + 1 < len(tokens):
+            found = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            found = tok.split("=", 1)[1]
+        i += 1
+    if found:
+        cleaned = found.strip()
+        if cleaned and cleaned.lower() not in ("auto", "system"):
+            return normalize_lang(cleaned)
+    return detect_system_language()
+
+
+def _resolve_cmd_lang(args: argparse.Namespace) -> str:
+    raw = getattr(args, "lang", None)
+    if raw and str(raw).strip().lower() not in ("auto", "system"):
+        return normalize_lang(str(raw))
+    preset = getattr(args, "_cli_lang", None)
+    if preset:
+        return normalize_lang(str(preset))
+    return detect_system_language()
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
+    cli_lang = _resolve_cmd_lang(args)
     t0 = time.perf_counter()
     res = sync_client_data(
         game_dir=args.game_dir,
@@ -34,27 +72,37 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         map_names=args.maps,
     )
     dt = time.perf_counter() - t0
-    print(f"[同步完成] 耗时 {dt:.2f}s")
-    print(f"  客户端版本 : {res.version} (完整: {res.full_version}, build: {res.build})")
-    print(f"  输出目录   : {res.output_dir}")
-    print(f"  实体定义数 : {res.entity_def_count}")
-    print(f"  战舰总数   : {res.ship_count}（中文词条命中: {res.ship_zh_hit_count}）")
-    print(f"  弹药/消耗品: {res.projectile_count} / {res.consumable_count}")
-    print(f"  提取地图数 : {res.map_count}")
-    print(f"  中文字体   : {', '.join(res.font_files) if res.font_files else '使用系统字体'}")
-    print(f"  汉化来源数 : {len(res.i18n_sources)}")
+    fonts_txt = ", ".join(res.font_files) if res.font_files else tr(cli_lang, "cli_sync_sys_font")
+    print(tr(cli_lang, "cli_sync_done", dt=dt))
+    print(tr(cli_lang, "cli_sync_ver", ver=res.version, full=res.full_version, build=res.build))
+    print(tr(cli_lang, "cli_sync_out", out=res.output_dir))
+    print(tr(cli_lang, "cli_sync_defs", n=res.entity_def_count))
+    print(tr(cli_lang, "cli_sync_ships", total=res.ship_count, zh=res.ship_zh_hit_count))
+    print(tr(cli_lang, "cli_sync_proj_cons", proj=res.projectile_count, cons=res.consumable_count))
+    print(tr(cli_lang, "cli_sync_maps", n=res.map_count))
+    print(tr(cli_lang, "cli_sync_fonts", fonts=fonts_txt))
+    print(tr(cli_lang, "cli_sync_i18n_sources", n=len(res.i18n_sources)))
     for src in res.i18n_sources:
-        print(f"    - [{src['kind']}] {src['path']} -> {src['inner_path']} ({src['key_count']} 条)")
+        print(
+            tr(
+                cli_lang,
+                "cli_sync_source_item",
+                kind=src["kind"],
+                path=src["path"],
+                inner=src["inner_path"],
+                count=src["key_count"],
+            )
+        )
     return 0
 
 
-def _format_cli_result(tl: Any) -> str:
+def _format_cli_result(tl: Any, lang: str = "zh_CN") -> str:
     if getattr(tl, "battle_ended", True):
-        return str(tl.result_zh)
+        return translate_result_banner(str(tl.result_zh), lang)
     post_res = getattr(tl, "post_battle_result_zh", None)
     if post_res:
-        return f"回放结束（主视角提前退出，战后结算：{post_res}）"
-    return "回放结束（主视角提前退出，战局尚未结束）"
+        return tr(lang, "cli_early_exit_post", post=translate_result_banner(str(post_res), lang))
+    return tr(lang, "cli_early_exit")
 
 
 def _summarize_damage_entries(entries: Any) -> tuple[int, int]:
@@ -89,35 +137,65 @@ def _summarize_damage_entries(entries: Any) -> tuple[int, int]:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
+    cli_lang = _resolve_cmd_lang(args)
     t0 = time.perf_counter()
-    tl, _store = parse_replay(args.replay, data_dir=args.data_dir)
+    tl, store = parse_replay(args.replay, data_dir=args.data_dir)
     dt = time.perf_counter() - t0
-    print(f"[解析完成] 耗时 {dt:.2f}s")
-    print(f"  回放版本 : {tl.client_version}（使用本地定义 v{tl.short_version}）")
-    print(f"  战斗地图 : {tl.map_zh_name} ({tl.map_space})")
-    print(f"  模式/结果: {tl.battle_type_zh} · {tl.scenario_zh} | {_format_cli_result(tl)}")
-    print(f"  录制玩家 : {tl.player_name} | 帧数: {len(tl.frames)}")
+    map_name = store.get_map_name(tl.map_space, lang=cli_lang) if store is not None else tl.map_zh_name
+    btype_name = store.get_battle_type_name(tl.battle_type, lang=cli_lang) if store is not None else tl.battle_type_zh
+    scenario_name = store.get_scenario_name(tl.scenario, lang=cli_lang) if store is not None else tl.scenario_zh
+
+    print(tr(cli_lang, "cli_inspect_done", dt=dt))
+    print(tr(cli_lang, "cli_inspect_ver", ver=tl.client_version, short=tl.short_version))
+    print(tr(cli_lang, "cli_inspect_map", map=map_name, space=tl.map_space))
+    print(
+        tr(
+            cli_lang,
+            "cli_inspect_mode",
+            btype=btype_name,
+            scenario=scenario_name,
+            result=_format_cli_result(tl, cli_lang),
+        )
+    )
+    print(tr(cli_lang, "cli_inspect_player", player=tl.player_name, frames=len(tl.frames)))
     if tl.frames:
         last_frame = tl.frames[-1]
         ribbon_total = sum(r.count for r in last_frame.self_ribbons)
         ribbon_kinds = len(last_frame.self_ribbons)
         cons_slots = max((len(f.self_consumables) for f in tl.frames), default=0)
-        print(f"  主角勋带 : 累计 {ribbon_total} 枚（{ribbon_kinds} 类） | 消耗品槽位: {cons_slots} 个")
+        print(tr(cli_lang, "cli_inspect_ribbons", total=ribbon_total, kinds=ribbon_kinds, slots=cons_slots))
         dmg_dealt = getattr(last_frame, "self_damage_dealt", ())
         dmg_taken = getattr(last_frame, "self_damage_taken", ())
         if dmg_dealt or dmg_taken:
             dealt_ships, dealt_total = _summarize_damage_entries(dmg_dealt)
             taken_ships, taken_total = _summarize_damage_entries(dmg_taken)
             print(
-                f"  交火明细 : 造成伤害 {dealt_ships} 艘（合计 {dealt_total:,}） | "
-                f"承受伤害 {taken_ships} 艘（合计 {taken_total:,}）"
+                tr(
+                    cli_lang,
+                    "cli_inspect_dmg",
+                    dealt_ships=dealt_ships,
+                    dealt_total=dealt_total,
+                    taken_ships=taken_ships,
+                    taken_total=taken_total,
+                )
             )
-    print("  诊断统计 :", json.dumps(tl.diagnostics, ensure_ascii=False))
-    print("\n  参战舰船（中文名）：")
+    print(tr(cli_lang, "cli_inspect_diag", diag=json.dumps(tl.diagnostics, ensure_ascii=False)))
+    print(tr(cli_lang, "cli_inspect_ships_hdr"))
+    side_ally = tr(cli_lang, "cli_side_ally")
+    side_enemy = tr(cli_lang, "cli_side_enemy")
+    self_tag = tr(cli_lang, "cli_self_tag")
     for m in sorted(tl.ships_meta.values(), key=lambda x: (x.team_id, -x.level, x.species)):
-        side = "我方" if m.team_id == tl.ally_team_id else "敌方"
-        tag = " [自己]" if m.vehicle_id == tl.player_vehicle_id else ""
-        print(f"    [{side}] Lv{m.level:2d} {m.species:10s} {m.zh_name:14s} ({m.player_name}){tag}")
+        side = side_ally if m.team_id == tl.ally_team_id else side_enemy
+        tag = self_tag if m.vehicle_id == tl.player_vehicle_id else ""
+        if store is not None:
+            ship_disp = store.get_ship_name_from_dict(
+                {"zh_name": m.zh_name, "ru_name": m.ru_name, "internal_name": m.internal_name},
+                lang=cli_lang,
+                fallback=m.zh_name,
+            )
+        else:
+            ship_disp = m.zh_name
+        print(f"    [{side}] Lv{m.level:2d} {m.species:10s} {ship_disp:14s} ({m.player_name}){tag}")
     return 0
 
 
@@ -136,31 +214,40 @@ _RESOLUTION_ALIASES: dict[str, tuple[int, int]] = {
 }
 
 
-def _parse_resolution(res_str: str) -> tuple[int, int]:
+def _parse_resolution(res_str: str, lang: str | None = None) -> tuple[int, int]:
     key = res_str.strip().lower().replace("×", "x").replace(" ", "")
     if key in _RESOLUTION_ALIASES:
         return _RESOLUTION_ALIASES[key]
+    cli_lang = normalize_lang(lang) if lang else detect_system_language()
     allowed_txt = " / ".join(f"{w}x{h}" for _k, w, h in ALLOWED_RESOLUTIONS)
     raise argparse.ArgumentTypeError(
-        f"仅支持 16:9 常见分辨率（720p / 1K / 2K / 4K：{allowed_txt}），收到: {res_str}"
+        tr(cli_lang, "cli_err_resolution", allowed=allowed_txt, val=res_str)
     )
 
 
-def _parse_speed(speed_str: str) -> float:
+def _parse_speed(speed_str: str, lang: str | None = None) -> float:
+    cli_lang = normalize_lang(lang) if lang else detect_system_language()
     try:
         val = float(speed_str)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"播放倍率必须是数字（{MIN_SPEED_MULTIPLIER}~{MAX_SPEED_MULTIPLIER}），收到: {speed_str}") from exc
+        raise argparse.ArgumentTypeError(
+            tr(cli_lang, "cli_err_speed_num", min=MIN_SPEED_MULTIPLIER, max=MAX_SPEED_MULTIPLIER, val=speed_str)
+        ) from exc
     if val < MIN_SPEED_MULTIPLIER or val > MAX_SPEED_MULTIPLIER:
         raise argparse.ArgumentTypeError(
-            f"播放倍率仅允许 {MIN_SPEED_MULTIPLIER}x（慢2倍）至 {MAX_SPEED_MULTIPLIER}x（快4倍），收到: {val}"
+            tr(cli_lang, "cli_err_speed_range", min=MIN_SPEED_MULTIPLIER, max=MAX_SPEED_MULTIPLIER, val=val)
         )
     return round(val, 2)
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
+    cli_lang = (
+        normalize_lang(args.lang)
+        if (args.lang and str(args.lang).strip().lower() not in ("auto", "system"))
+        else detect_system_language()
+    )
     t0 = time.perf_counter()
-    out_w, out_h = _parse_resolution(args.resolution)
+    out_w, out_h = _parse_resolution(args.resolution, lang=cli_lang)
     out_mp4 = Path(args.output) if args.output else Path("output") / (Path(args.replay).stem + ".mp4")
     cfg = RenderConfig(
         fps=args.fps,
@@ -195,25 +282,46 @@ def _cmd_render(args: argparse.Namespace) -> int:
         max_frames=args.max_frames,
     )
     t2 = time.perf_counter()
-    print(f"[渲染完成] 解析 {t1 - t0:.2f}s | 渲染+编码 {t2 - t1:.2f}s | 总耗时 {t2 - t0:.2f}s")
+    map_name = store.get_map_name(tl.map_space, lang=cli_lang) if store is not None else tl.map_zh_name
+    btype_name = store.get_battle_type_name(tl.battle_type, lang=cli_lang) if store is not None else tl.battle_type_zh
+    print(tr(cli_lang, "cli_render_done", parse_dt=t1 - t0, enc_dt=t2 - t1, total_dt=t2 - t0))
     print(
-        f"  输出视频 : {res.video_path} ({res.width}x{res.height}, {res.total_frames} 帧 @ {res.fps}fps, "
-        f"{cfg.resolved_speed_multiplier():.2g}x / {cfg.effective_battle_speed():.0f}x 战局速, {res.encoder_used})"
+        tr(
+            cli_lang,
+            "cli_render_video",
+            path=res.video_path,
+            w=res.width,
+            h=res.height,
+            frames=res.total_frames,
+            fps=res.fps,
+            mult=cfg.resolved_speed_multiplier(),
+            eff=cfg.effective_battle_speed(),
+            enc=res.encoder_used,
+        )
     )
-    print(f"  地图/模式: {tl.map_zh_name} · {tl.battle_type_zh} ({_format_cli_result(tl)})")
+    print(
+        tr(
+            cli_lang,
+            "cli_render_map",
+            map=map_name,
+            btype=btype_name,
+            result=_format_cli_result(tl, cli_lang),
+        )
+    )
     if res.keyframe_paths:
-        print(f"  关键帧图 : 共导出 {len(res.keyframe_paths)} 张")
+        print(tr(cli_lang, "cli_render_keyframes", n=len(res.keyframe_paths)))
         for p in res.keyframe_paths:
             print(f"    - {p}")
     return 0
 
 
 def _cmd_versions(args: argparse.Namespace) -> int:
+    cli_lang = _resolve_cmd_lang(args)
     vers = list_synced_versions(args.data_dir)
     if not vers:
-        print("当前尚未同步任何俄服客户端版本，请运行 `korabli-minimap sync`。")
+        print(tr(cli_lang, "cli_versions_empty"))
         return 0
-    print("已同步的俄服客户端版本：")
+    print(tr(cli_lang, "cli_versions_header"))
     for v in vers:
         print(f"  - {v}")
     return 0
@@ -222,77 +330,140 @@ def _cmd_versions(args: argparse.Namespace) -> int:
 def _cmd_gui(args: argparse.Namespace) -> int:
     from .gui import launch_gui
 
-    return launch_gui(data_dir=args.data_dir)
+    raw_lang = getattr(args, "lang", "auto")
+    lang_override = (
+        None
+        if (not raw_lang or str(raw_lang).strip().lower() in ("auto", "system"))
+        else normalize_lang(str(raw_lang))
+    )
+    return launch_gui(data_dir=args.data_dir, lang=lang_override)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
+    cli_lang = normalize_lang(lang) if lang else detect_system_language()
+    lang_choices = ["auto", "zh_CN", "zh_TW", "ru", "en"]
+
     parser = argparse.ArgumentParser(
         prog="korabli-minimap",
-        description="俄服《战舰世界》（Mir Korabley / Lesta）扁平化小地图回放渲染工具",
+        description=tr(cli_lang, "cli_desc"),
     )
+    parser.set_defaults(_cli_lang=cli_lang)
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=DEFAULT_DATA_DIR,
-        help=f"版本化数据缓存目录（默认: {DEFAULT_DATA_DIR}）",
+        help=tr(cli_lang, "cli_help_data_dir", default=DEFAULT_DATA_DIR),
+    )
+    parser.add_argument(
+        "--lang",
+        type=str,
+        default="auto",
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
     # sync
-    p_sync = sub.add_parser("sync", help="从俄服客户端目录同步版本定义、地图与汉化 mod")
+    p_sync = sub.add_parser("sync", help=tr(cli_lang, "cli_help_sync"))
     p_sync.add_argument(
         "--game-dir",
         type=Path,
         default=DEFAULT_GAME_DIR,
-        help=f"俄服游戏根目录（默认: {DEFAULT_GAME_DIR}）",
+        help=tr(cli_lang, "cli_help_game_dir", default=DEFAULT_GAME_DIR),
     )
-    p_sync.add_argument("--build", type=str, default=None, help="指定 bin/<build> 目录号（默认自动选取最新版本）")
-    p_sync.add_argument("--i18n-only", action="store_true", help="仅快速同步汉化 mod 船名/地图名与字体")
-    p_sync.add_argument("--maps", nargs="*", default=None, help="仅提取指定地图名（默认提取全部战斗地图）")
+    p_sync.add_argument("--build", type=str, default=None, help=tr(cli_lang, "cli_help_build"))
+    p_sync.add_argument("--i18n-only", action="store_true", help=tr(cli_lang, "cli_help_i18n_only"))
+    p_sync.add_argument("--maps", nargs="*", default=None, help=tr(cli_lang, "cli_help_maps"))
+    p_sync.add_argument(
+        "--lang",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
+    )
     p_sync.set_defaults(func=_cmd_sync)
 
     # inspect
-    p_ins = sub.add_parser("inspect", help="解析并校验 .korablireplay 回放元数据、船名汉化与事件统计")
-    p_ins.add_argument("replay", type=Path, help=".korablireplay 文件路径")
+    p_ins = sub.add_parser("inspect", help=tr(cli_lang, "cli_help_inspect"))
+    p_ins.add_argument("replay", type=Path, help=tr(cli_lang, "cli_help_replay"))
+    p_ins.add_argument(
+        "--lang",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
+    )
     p_ins.set_defaults(func=_cmd_inspect)
 
     # render
-    p_ren = sub.add_parser("render", help="将 .korablireplay 渲染为扁平化 H.264 MP4 小地图回放视频")
-    p_ren.add_argument("replay", type=Path, help=".korablireplay 文件路径")
-    p_ren.add_argument("-o", "--output", type=Path, default=None, help="输出 MP4 文件路径")
-    p_ren.add_argument("--fps", type=int, default=DEFAULT_FPS, help="输出视频帧率（默认 25fps，与倍速解耦，调高仅提升流畅度）")
-    p_ren.add_argument("--speed", type=_parse_speed, default=DEFAULT_SPEED_MULTIPLIER, help="播放倍率（0.5=慢2倍 ~ 4.0=快4倍，默认 1.0 对齐原项目 20× 战局速）")
-    p_ren.add_argument("--resolution", type=str, default="1920x1080", help="输出分辨率（仅支持 720p / 1K / 2K / 4K，默认 1920x1080）")
-    p_ren.add_argument("--lang", type=str, default="auto", choices=["auto", "zh_CN", "zh_TW", "ru", "en"], help="渲染画面语言（auto 跟随系统，或指定 zh_CN / zh_TW / ru / en）")
-    p_ren.add_argument("--encoder", type=str, default="auto", choices=["auto", "nvenc", "amf", "qsv", "x264"], help="视频编码器（默认 auto 自动优先 GPU 硬件编码，失败回退 x264）")
-    p_ren.add_argument("--keyframes-dir", type=Path, default=None, help="同时导出代表性关键帧 PNG 到此目录")
-    p_ren.add_argument("--max-frames", type=int, default=None, help="仅渲染前 N 帧（用于快速调试）")
-    p_ren.add_argument("--no-smoke", action="store_true", help="关闭地图烟雾渲染")
-    p_ren.add_argument("--no-unspotted-names", action="store_true", help="关闭灭点船只名称显示")
-    p_ren.add_argument("--no-spotted-names", action="store_true", help="关闭在点船只名称显示")
-    p_ren.add_argument("--no-shells", action="store_true", help="关闭炮弹轨迹显示")
-    p_ren.add_argument("--no-torpedoes", action="store_true", help="关闭鱼雷轨迹显示")
-    p_ren.add_argument("--no-planes", action="store_true", help="关闭航空中队显示")
-    p_ren.add_argument("--no-chat", action="store_true", help="关闭底部局内聊天区域显示")
-    p_ren.add_argument("--no-ribbons", action="store_true", help="关闭作战勋带面板显示")
-    p_ren.add_argument("--no-consumables", action="store_true", help="关闭主角消耗品状态栏显示")
-    p_ren.add_argument("--no-damage-log", action="store_true", help="关闭交火伤害明细面板显示")
+    p_ren = sub.add_parser("render", help=tr(cli_lang, "cli_help_render"))
+    p_ren.add_argument("replay", type=Path, help=tr(cli_lang, "cli_help_replay"))
+    p_ren.add_argument("-o", "--output", type=Path, default=None, help=tr(cli_lang, "cli_help_output"))
+    p_ren.add_argument("--fps", type=int, default=DEFAULT_FPS, help=tr(cli_lang, "cli_help_fps"))
+    p_ren.add_argument(
+        "--speed",
+        type=lambda s: _parse_speed(s, lang=cli_lang),
+        default=DEFAULT_SPEED_MULTIPLIER,
+        help=tr(cli_lang, "cli_help_speed"),
+    )
+    p_ren.add_argument("--resolution", type=str, default="1920x1080", help=tr(cli_lang, "cli_help_res"))
+    p_ren.add_argument(
+        "--lang",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
+    )
+    p_ren.add_argument(
+        "--encoder",
+        type=str,
+        default="auto",
+        choices=["auto", "nvenc", "amf", "qsv", "x264"],
+        help=tr(cli_lang, "cli_help_encoder"),
+    )
+    p_ren.add_argument("--keyframes-dir", type=Path, default=None, help=tr(cli_lang, "cli_help_keyframes"))
+    p_ren.add_argument("--max-frames", type=int, default=None, help=tr(cli_lang, "cli_help_max_frames"))
+    p_ren.add_argument("--no-smoke", action="store_true", help=tr(cli_lang, "cli_help_no_smoke"))
+    p_ren.add_argument("--no-unspotted-names", action="store_true", help=tr(cli_lang, "cli_help_no_unspotted"))
+    p_ren.add_argument("--no-spotted-names", action="store_true", help=tr(cli_lang, "cli_help_no_spotted"))
+    p_ren.add_argument("--no-shells", action="store_true", help=tr(cli_lang, "cli_help_no_shells"))
+    p_ren.add_argument("--no-torpedoes", action="store_true", help=tr(cli_lang, "cli_help_no_torpedoes"))
+    p_ren.add_argument("--no-planes", action="store_true", help=tr(cli_lang, "cli_help_no_planes"))
+    p_ren.add_argument("--no-chat", action="store_true", help=tr(cli_lang, "cli_help_no_chat"))
+    p_ren.add_argument("--no-ribbons", action="store_true", help=tr(cli_lang, "cli_help_no_ribbons"))
+    p_ren.add_argument("--no-consumables", action="store_true", help=tr(cli_lang, "cli_help_no_consumables"))
+    p_ren.add_argument("--no-damage-log", action="store_true", help=tr(cli_lang, "cli_help_no_damage_log"))
     p_ren.set_defaults(func=_cmd_render)
 
     # versions
-    p_ver = sub.add_parser("versions", help="列出已同步的俄服版本缓存")
+    p_ver = sub.add_parser("versions", help=tr(cli_lang, "cli_help_versions"))
+    p_ver.add_argument(
+        "--lang",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
+    )
     p_ver.set_defaults(func=_cmd_versions)
 
     # gui
-    p_gui = sub.add_parser("gui", help="启动桌面图形界面（自动识别正式服/PT、拖拽批量渲染）")
+    p_gui = sub.add_parser("gui", help=tr(cli_lang, "cli_help_gui"))
+    p_gui.add_argument(
+        "--lang",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=lang_choices,
+        help=tr(cli_lang, "cli_help_lang"),
+    )
     p_gui.set_defaults(func=_cmd_gui)
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    cli_lang = _detect_cli_lang(argv)
+    parser = build_parser(lang=cli_lang)
     args = parser.parse_args(argv)
     return int(args.func(args))
 

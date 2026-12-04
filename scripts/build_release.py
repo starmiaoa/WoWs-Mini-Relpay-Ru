@@ -16,10 +16,22 @@ from sign_binary import sign_executable
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ENTRY_SCRIPT = PROJECT_ROOT / "packaging" / "entry_gui.py"
-ICON_PATH = PROJECT_ROOT / "packaging" / "app_icon.ico"
-TUTORIAL_SRC = PROJECT_ROOT / "packaging" / "README.ZH-CN.txt"
-INNO_SCRIPT = PROJECT_ROOT / "packaging" / "installer.iss"
+PACKAGING_DIR = PROJECT_ROOT / "packaging"
+ENTRY_SCRIPT = PACKAGING_DIR / "entry_gui.py"
+ICON_PATH = PACKAGING_DIR / "app_icon.ico"
+INNO_SCRIPT = PACKAGING_DIR / "installer.iss"
+README_FILES: tuple[str, ...] = (
+    "README.ZH-CN.txt",
+    "README.ZH-TW.txt",
+    "README.RU.txt",
+    "README.EN.txt",
+)
+QT_TRANSLATION_FILES: tuple[str, ...] = (
+    "qtbase_zh_CN.qm",
+    "qtbase_zh_TW.qm",
+    "qtbase_ru.qm",
+    "qtbase_en.qm",
+)
 PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
 BUILD_ROOT = PROJECT_ROOT / "build" / "nuitka"
 DIST_ROOT = PROJECT_ROOT / "dist"
@@ -94,6 +106,42 @@ def _ensure_icon() -> Path:
 
         gen_icon_main()
     return ICON_PATH
+
+
+def _copy_readme_files(dest_dir: Path) -> list[Path]:
+    """复制全部 4 语发布快速指南到独立发布目录。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for filename in README_FILES:
+        src = PACKAGING_DIR / filename
+        if not src.is_file():
+            raise FileNotFoundError(f"缺少多语言指南源文件: {src}")
+        dst = dest_dir / filename
+        shutil.copyfile(src, dst)
+        copied.append(dst)
+    return copied
+
+
+def _copy_qt_translations(dest_dir: Path) -> list[Path]:
+    """从 PySide6 翻译目录复制 4 语 Qt 基础翻译文件到 dest_dir/translations。"""
+    from PySide6.QtCore import QLibraryInfo
+
+    tr_src_dir = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+    if not tr_src_dir.is_dir():
+        raise FileNotFoundError(f"未找到 PySide6 翻译目录: {tr_src_dir}")
+
+    tr_dst_dir = dest_dir / "translations"
+    tr_dst_dir.mkdir(parents=True, exist_ok=True)
+
+    copied: list[Path] = []
+    for filename in QT_TRANSLATION_FILES:
+        src = tr_src_dir / filename
+        if not src.is_file():
+            raise FileNotFoundError(f"缺少 Qt 基础翻译文件: {src}")
+        dst = tr_dst_dir / filename
+        shutil.copyfile(src, dst)
+        copied.append(dst)
+    return copied
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -218,11 +266,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[错误] 未找到编译产物: {exe_path}")
         return 1
 
-    print("[2/6] 正在写入便携版教程文件 README.ZH-CN.txt ...")
-    if not TUTORIAL_SRC.is_file():
-        print(f"[错误] 缺少教程源文件: {TUTORIAL_SRC}")
+    print("[2/6] 正在写入多语言使用指南与 Qt 原生翻译文件 ...")
+    try:
+        copied_readmes = _copy_readme_files(DIST_APP_DIR)
+        copied_qm = _copy_qt_translations(DIST_APP_DIR)
+    except FileNotFoundError as exc:
+        print(f"[错误] {exc}")
         return 1
-    shutil.copyfile(TUTORIAL_SRC, DIST_APP_DIR / "README.ZH-CN.txt")
+    qm_kb = sum(p.stat().st_size for p in copied_qm) / 1024.0
+    print(f"  多语言指南 : {', '.join(p.name for p in copied_readmes)}")
+    print(f"  Qt 翻译包  : {', '.join(p.name for p in copied_qm)} ({qm_kb:.1f} KB)")
 
     # 确保便携包干净（不含个人缓存 data/ 或 output/）
     for extra in ("data", "output"):

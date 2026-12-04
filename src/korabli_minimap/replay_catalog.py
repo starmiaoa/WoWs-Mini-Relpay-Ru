@@ -14,6 +14,7 @@ from .i18n import (
     format_english_map_name,
     normalize_lang,
     to_traditional_zh,
+    tr,
     translate_species_short,
 )
 from .parser.container import read_replay_meta_only
@@ -105,7 +106,7 @@ def _format_ship_display(
         return clean_english_ship_name(ship_slug)
     if cleaned and ship_index:
         return f"{cleaned} ({ship_index})"
-    return cleaned or ship_index or "Unknown"
+    return cleaned or ship_index or tr(code, "hud_unknown_ship")
 
 
 def _parse_datetime_from_digits(date_str: str, time_str: str) -> tuple[str, float]:
@@ -179,13 +180,13 @@ def parse_replay_item(
         except Exception:
             pass
 
+    code = normalize_lang(lang)
     if not battle_time_str:
         if mtime > 0:
             battle_time_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
         else:
-            battle_time_str = "未知时间"
+            battle_time_str = tr(code, "unknown_time")
 
-    code = normalize_lang(lang)
     ship_display = _format_ship_display(ship_index, ship_slug, store, loc_bundle=loc_bundle, lang=code)
     if map_space:
         if store is not None:
@@ -202,7 +203,7 @@ def parse_replay_item(
         else:
             map_display = format_english_map_name(map_space) if code == "en" else map_space
     else:
-        map_display = "Unknown" if code == "en" else ("Неизв." if code == "ru" else "未知地图")
+        map_display = tr(code, "unknown_map")
 
     return ReplayListItem(
         path=path,

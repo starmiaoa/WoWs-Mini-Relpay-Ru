@@ -37,9 +37,12 @@ from ..domain.models import (
 )
 from ..extractor.store import VersionDataStore
 from ..i18n import (
+    format_unknown_ship,
     normalize_lang,
     tr,
     translate_chat_channel,
+    translate_chat_sender,
+    translate_death_reason,
     translate_result_banner,
 )
 from .coords import MapProjection
@@ -184,6 +187,7 @@ class MinimapFrameRenderer:
             version_fonts_dir=store.fonts_dir,
             regular_override=self.config.font_path,
             bold_override=self.config.bold_font_path,
+            language=self.lang,
         )
 
         self._show_ribbons: bool = bool(getattr(self.config, "show_ribbons", True))
@@ -221,7 +225,13 @@ class MinimapFrameRenderer:
         else:
             # 预缓存本局所有舰船在当前渲染语言下的名称（O(1) 查询，零逐帧开销）
             self._ship_names_by_vid = {
-                vid: store.get_ship_name(m.ship_params_id, lang=self.lang, fallback=m.zh_name)
+                vid: store.get_ship_name(
+                    m.ship_params_id,
+                    lang=self.lang,
+                    fallback=""
+                    if (not m.internal_name and (not m.ru_name or m.zh_name.startswith("战舰#")))
+                    else m.zh_name,
+                )
                 for vid, m in timeline.ships_meta.items()
             }
             self.icons = GameIconFactory(icons_dir=store.icons_dir)
@@ -315,6 +325,8 @@ class MinimapFrameRenderer:
     def _ship_name(self, meta: ShipMeta | None) -> str:
         if meta is None:
             return self._t("hud_unknown_ship")
+        if not meta.internal_name and (not meta.ru_name or meta.zh_name.startswith("战舰#")):
+            return format_unknown_ship(meta.ship_params_id, self.lang)
         return self._ship_names_by_vid.get(meta.vehicle_id, meta.zh_name)
 
     def _relation_color(self, relation: int) -> tuple[int, int, int, int]:
@@ -1345,6 +1357,8 @@ class MinimapFrameRenderer:
         ship_font = self.fonts.get(13, bold=False)
         full_nick = f"[{meta.clan_tag}]{meta.player_name}" if meta.clan_tag else meta.player_name
         tier_txt = ROMAN_TIERS.get(meta.level, str(meta.level))
+        if tier_txt == "★" and not self.fonts.has_glyph("★"):
+            tier_txt = "XI"
         ship_disp = self._ship_name(meta)
         ship_sub = f"{tier_txt} {ship_disp}" if is_ally else f"{ship_disp} {tier_txt}"
 
@@ -1669,7 +1683,7 @@ class MinimapFrameRenderer:
 
             # 右上角剩余次数角标
             if slot.num_uses_left < 0:
-                chg_txt = "∞"
+                chg_txt = "∞" if self.fonts.has_glyph("∞", bold=True) else "INF"
                 chg_col = (180, 225, 215, 235)
             elif slot.num_uses_left > 0:
                 chg_txt = str(slot.num_uses_left)
@@ -2045,13 +2059,18 @@ class MinimapFrameRenderer:
                     if cm.sender_relation in (RELATION_SELF, RELATION_ALLY, RELATION_ENEMY, RELATION_DIVISION)
                     else self.theme.text_secondary
                 )
+                sender_disp = translate_chat_sender(
+                    cm.sender_name,
+                    self.lang,
+                    sender_vehicle_id=cm.sender_vehicle_id,
+                )
                 sender_ship = (
                     self._ship_names_by_vid.get(cm.sender_vehicle_id, cm.sender_ship_zh)
                     if cm.sender_vehicle_id is not None
                     else cm.sender_ship_zh
                 )
                 ship_part = f"({sender_ship})" if sender_ship else ""
-                sender_str = f"{cm.sender_name}{ship_part}:"
+                sender_str = f"{sender_disp}{ship_part}:"
                 d.text((cx, ry), sender_str, font=meta_font, fill=sender_col, anchor="lm")
                 sb = d.textbbox((cx, ry), sender_str, font=meta_font, anchor="lm")
                 cx = sb[2] + 9
@@ -2117,8 +2136,11 @@ class MinimapFrameRenderer:
                     _blit_rgba(panel, frag_ic, round(cx - frag_ic.width / 2), round(ry - frag_ic.height / 2))
                     half_gap = max(18, frag_ic.width // 2 + 8)
                 else:
-                    d.text((cx, ry), ev.death_type_zh, font=self.fonts.get(12, bold=True), fill=self.theme.text_secondary, anchor="mm")
-                    half_gap = 22
+                    reason_txt = translate_death_reason(ev.death_type_id, self.lang)
+                    reason_font = self.fonts.get(12, bold=True)
+                    rb = d.textbbox((0, 0), reason_txt, font=reason_font)
+                    d.text((cx, ry), reason_txt, font=reason_font, fill=self.theme.text_secondary, anchor="mm")
+                    half_gap = max(22, (rb[2] - rb[0]) // 2 + 6)
 
                 k_icon_x = cx - half_gap - 22
                 if km is not None:

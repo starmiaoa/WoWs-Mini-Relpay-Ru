@@ -218,11 +218,13 @@ def load_localization(client: KorabliClientInfo) -> LocalizationBundle:
 
 
 def extract_game_localization_dict(bundle: LocalizationBundle) -> dict[str, dict[str, str]]:
-    """提取地图、战斗模式、场景与常见 UI 文案映射，写入本地缓存。"""
+    """提取地图、战斗模式、场景与常见 UI 文案映射（含中俄双语），写入本地缓存。"""
     maps_zh: dict[str, str] = {}
     maps_ru: dict[str, str] = {}
     modes_zh: dict[str, str] = {}
+    modes_ru: dict[str, str] = {}
     scenarios_zh: dict[str, str] = {}
+    scenarios_ru: dict[str, str] = {}
 
     all_keys = set(bundle.zh_catalog.keys()) | set(bundle.ru_catalog.keys())
     for k in all_keys:
@@ -233,11 +235,17 @@ def extract_game_localization_dict(bundle: LocalizationBundle) -> dict[str, dict
         elif k.startswith("IDS_GAMEMODE_") and k.endswith("_TITLE"):
             mode_key = k[len("IDS_GAMEMODE_") : -len("_TITLE")]
             modes_zh[mode_key] = bundle.get_zh(k, mode_key)
+            ru_val = bundle.get_ru(k)
+            if ru_val:
+                modes_ru[mode_key] = ru_val
         elif k.startswith("IDS_SCENARIO_") and not k.endswith(("_DESCR", "_TOOLTIP")):
             scen_key = k[len("IDS_SCENARIO_") :]
             scenarios_zh[scen_key] = bundle.get_zh(k, scen_key)
+            ru_val = bundle.get_ru(k)
+            if ru_val:
+                scenarios_ru[scen_key] = ru_val
 
-    # 常见战斗队列类型中文名称
+    # 常见战斗队列类型中/俄文名称
     battle_types_keys = {
         "RandomBattle": "IDS_RANDOMBATTLE",
         "CooperativeBattle": "IDS_COOPERATIVEBATTLE",
@@ -249,13 +257,42 @@ def extract_game_localization_dict(bundle: LocalizationBundle) -> dict[str, dict
         "EventBattle": "IDS_EVENTBATTLE",
     }
     battle_types_zh: dict[str, str] = {}
+    battle_types_ru: dict[str, str] = {}
     for btype, ids_key in battle_types_keys.items():
         battle_types_zh[btype] = bundle.get_zh(ids_key, btype)
+        ru_val = bundle.get_ru(ids_key)
+        if ru_val:
+            battle_types_ru[btype] = ru_val
+
+    # 扩展活动/特殊战斗队列类型（仅在词库实际命中时写入）
+    extra_battle_types_keys: dict[str, tuple[str, ...]] = {
+        "AirshipBattle": ("IDS_AIRSHIPBATTLE", "IDS_AIRSHIP_BATTLE"),
+        "AsymmetricBattle": ("IDS_ASYMMETRICBATTLE", "IDS_ASYMMETRIC_BATTLE"),
+        "ConvoyBattle": ("IDS_CONVOYBATTLE", "IDS_CONVOY_BATTLE"),
+        "GrandBattle": ("IDS_GRANDBATTLE", "IDS_GRAND_BATTLE"),
+        "HalloweenBattle": ("IDS_HALLOWEENBATTLE", "IDS_HALLOWEEN_BATTLE"),
+        "ArcadeBattle": ("IDS_ARCADEBATTLE",),
+        "ClubBattle": ("IDS_CLUBBATTLE",),
+        "RatingBattle": ("IDS_RATINGBATTLE",),
+        "TournamentBattle": ("IDS_TOURNAMENTBATTLE",),
+        "TrialBattle": ("IDS_TRIALBATTLE",),
+        "TutorialBattle": ("IDS_TUTORIALBATTLE",),
+    }
+    for btype, ids_keys in extra_battle_types_keys.items():
+        zh_val = next((bundle.zh_catalog[k] for k in ids_keys if bundle.zh_catalog.get(k)), "")
+        ru_val = next((bundle.ru_catalog[k] for k in ids_keys if bundle.ru_catalog.get(k)), "")
+        if zh_val or ru_val:
+            battle_types_zh[btype] = zh_val or ru_val
+        if ru_val:
+            battle_types_ru[btype] = ru_val
 
     return {
         "maps_zh": dict(sorted(maps_zh.items())),
         "maps_ru": dict(sorted(maps_ru.items())),
         "modes_zh": dict(sorted(modes_zh.items())),
+        "modes_ru": dict(sorted(modes_ru.items())),
         "scenarios_zh": dict(sorted(scenarios_zh.items())),
+        "scenarios_ru": dict(sorted(scenarios_ru.items())),
         "battle_types_zh": battle_types_zh,
+        "battle_types_ru": battle_types_ru,
     }

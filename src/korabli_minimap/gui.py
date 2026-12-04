@@ -20,12 +20,25 @@ import time
 from typing import Any
 import webbrowser
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QRect, QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QLibraryInfo,
+    QModelIndex,
+    QObject,
+    QRect,
+    QSize,
+    QThread,
+    QTimer,
+    QTranslator,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QIcon,
     QPainter,
@@ -90,6 +103,7 @@ from .extractor.store import VersionDataStore, list_synced_versions, load_versio
 from .i18n import (
     SUPPORTED_LANGUAGES,
     detect_system_language,
+    localize_error_message,
     normalize_lang,
     tr,
     translate_client_channel,
@@ -106,6 +120,42 @@ from .replay_catalog import (
 
 PROJECT_ROOT = get_app_root()
 REPO_URL = "https://github.com/starmiaoa/WoWs-Mini-Relpay-Ru"
+
+_QT_TRANSLATION_FILES: dict[str, str] = {
+    "zh_CN": "qtbase_zh_CN.qm",
+    "zh_TW": "qtbase_zh_TW.qm",
+    "ru": "qtbase_ru.qm",
+    "en": "qtbase_en.qm",
+}
+
+
+def _install_qt_translator(
+    app: QApplication,
+    lang: str,
+    current_translator: QTranslator | None = None,
+) -> QTranslator | None:
+    """加载对应语言的 Qt 原生控件翻译（qtbase_*.qm），覆盖 QMessageBox 按钮与文本框右键菜单。"""
+    if current_translator is not None:
+        app.removeTranslator(current_translator)
+
+    code = normalize_lang(lang)
+    qm_name = _QT_TRANSLATION_FILES.get(code, f"qtbase_{code}.qm")
+    search_dirs: list[Path] = [get_app_root() / "translations"]
+    try:
+        qt_tr_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        if qt_tr_path:
+            search_dirs.append(Path(qt_tr_path))
+    except Exception:
+        pass
+
+    for tr_dir in search_dirs:
+        qm_file = tr_dir / qm_name
+        if qm_file.is_file():
+            translator = QTranslator()
+            if translator.load(str(qm_file)):
+                app.installTranslator(translator)
+                return translator
+    return None
 
 
 def _trim_process_memory() -> None:
@@ -775,11 +825,16 @@ class ReplayRowDelegate(QStyledItemDelegate):
 
         is_dropped = item.source == "手动拖入"
         tag_txt = tr(self.lang, "tag_drop") if is_dropped else ""
-        tag_w = 42 if is_dropped else 0
+        tag_font = QFont(option.font)
+        tag_font.setPointSize(8)
+        tag_font.setBold(True)
+        badge_w = max(36, QFontMetrics(tag_font).horizontalAdvance(tag_txt) + 12) if is_dropped else 0
+        tag_w = (badge_w + 10) if is_dropped else 0
         fm_ship = painter.fontMetrics()
-        elided_ship = fm_ship.elidedText(item.ship_display, Qt.TextElideMode.ElideRight, max(40, ship_w - tag_w))
+        avail_ship_w = max(40, ship_w - tag_w)
+        elided_ship = fm_ship.elidedText(item.ship_display, Qt.TextElideMode.ElideRight, avail_ship_w)
         painter.drawText(
-            QRect(content_left, rect.top(), ship_w - tag_w, rect.height()),
+            QRect(content_left, rect.top(), avail_ship_w, rect.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             elided_ship,
         )
@@ -788,13 +843,10 @@ class ReplayRowDelegate(QStyledItemDelegate):
             sw = fm_ship.horizontalAdvance(elided_ship)
             tx = content_left + sw + 8
             ty = rect.center().y() - 9
-            tag_rect = QRect(tx, ty, 36, 18)
+            tag_rect = QRect(tx, ty, badge_w, 18)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(235, 175, 45, 42))
             painter.drawRoundedRect(tag_rect, 4, 4)
-            tag_font = QFont(option.font)
-            tag_font.setPointSize(8)
-            tag_font.setBold(True)
             painter.setFont(tag_font)
             painter.setPen(QColor("#d98a00") if not self.dark_theme else QColor("#ffd166"))
             painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag_txt)
@@ -848,12 +900,14 @@ class AutoSyncWorker(QThread):
         game_dir: Path,
         data_dir: Path,
         i18n_only: bool = False,
+        lang: str = "zh_CN",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.game_dir = game_dir
         self.data_dir = data_dir
         self.i18n_only = i18n_only
+        self.lang = normalize_lang(lang)
 
     def run(self) -> None:
         from .extractor.sync import sync_client_data
@@ -872,8 +926,9 @@ class AutoSyncWorker(QThread):
             self.log_signal.emit(f"[Sync] Done: {msg}")
             self.finished_signal.emit(True, res.version, msg)
         except Exception as exc:
-            self.log_signal.emit(f"[Error] Sync failed: {exc}")
-            self.finished_signal.emit(False, "", str(exc))
+            loc_err = localize_error_message(exc, self.lang)
+            self.log_signal.emit(f"[Error] Sync failed: {loc_err}")
+            self.finished_signal.emit(False, "", loc_err)
         finally:
             gc.collect()
 
@@ -1016,7 +1071,7 @@ class BatchRenderWorker(QThread):
                 break
             except Exception as exc:
                 fail_count += 1
-                err = f"{item.ship_display} ({item.filename}): {exc}"
+                err = f"{item.ship_display} ({item.filename}): {localize_error_message(exc, self.lang)}"
                 errors.append(err)
                 self.log_signal.emit(f"  FAILED: {err}")
             finally:
@@ -1036,18 +1091,24 @@ class UpdateCheckWorker(QThread):
 
     finished_signal = Signal(bool, object, str)
 
-    def __init__(self, current_version: str, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        current_version: str,
+        lang: str = "zh_CN",
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self.current_version = current_version
+        self.lang = normalize_lang(lang)
 
     def run(self) -> None:
         from .updater import check_for_updates
 
         try:
-            info = check_for_updates(current_version=self.current_version)
+            info = check_for_updates(current_version=self.current_version, lang=self.lang)
             self.finished_signal.emit(True, info, "")
         except Exception as exc:
-            self.finished_signal.emit(False, None, str(exc))
+            self.finished_signal.emit(False, None, localize_error_message(exc, self.lang))
 
 
 class UpdateDownloadWorker(QThread):
@@ -1056,10 +1117,17 @@ class UpdateDownloadWorker(QThread):
     progress_signal = Signal(object, object)
     finished_signal = Signal(bool, str, str, bool)  # ok, pkg_path, err_msg, cancelled
 
-    def __init__(self, asset: Any, update_mode: str, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        asset: Any,
+        update_mode: str,
+        lang: str = "zh_CN",
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self.asset = asset
         self.update_mode = update_mode
+        self.lang = normalize_lang(lang)
         self._cancelled = False
 
     def request_cancel(self) -> None:
@@ -1073,13 +1141,14 @@ class UpdateDownloadWorker(QThread):
                 self.asset,
                 progress_callback=lambda done, total: self.progress_signal.emit(done, total),
                 cancel_check=lambda: self._cancelled,
+                lang=self.lang,
             )
-            validate_downloaded_package(pkg_path, self.update_mode)
+            validate_downloaded_package(pkg_path, self.update_mode, lang=self.lang)
             self.finished_signal.emit(True, str(pkg_path), "", False)
         except UpdateCancelledError:
             self.finished_signal.emit(False, "", "", True)
         except Exception as exc:
-            self.finished_signal.emit(False, "", str(exc), False)
+            self.finished_signal.emit(False, "", localize_error_message(exc, self.lang), False)
 
 
 class MainWindow(QMainWindow):
@@ -1115,6 +1184,12 @@ class MainWindow(QMainWindow):
         self._fps_buttons: dict[int, QPushButton] = {}
         self._speed_buttons: dict[float, QPushButton] = {}
         self._sync_status_state: tuple[str, str] = ("idle", "")
+        self._qt_translator: QTranslator | None = None
+        self._prog_title_state: tuple[str, dict[str, Any]] | None = None
+        self._prog_sub_state: tuple[str, dict[str, Any]] | None = None
+        self._update_status_state: tuple[str, dict[str, Any]] | None = None
+        self._update_prog_state: tuple[str, dict[str, Any]] | None = None
+        self._update_err_fallback: str = "err_unknown"
         self._icon_path: Path | None = _resolve_app_icon_path()
         self._win32_hicons: list[int] = []
         self._taskbar_icon_applied = False
@@ -1233,6 +1308,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._win32_hicons.clear()
+        if self._qt_translator is not None:
+            app = QApplication.instance()
+            if isinstance(app, QApplication):
+                app.removeTranslator(self._qt_translator)
+            self._qt_translator = None
         super().closeEvent(event)
 
     def _resolve_is_dark(self, mode: str) -> bool:
@@ -1969,7 +2049,36 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_sync_pill.setText("")
 
+    def _set_prog_title_state(self, key: str, **kwargs: Any) -> None:
+        self._prog_title_state = (key, dict(kwargs))
+        self.lbl_prog_title.setText(self._t(key, **kwargs))
+
+    def _set_prog_sub_state(self, key: str, **kwargs: Any) -> None:
+        self._prog_sub_state = (key, dict(kwargs))
+        self.lbl_prog_sub.setText(self._t(key, **kwargs))
+
+    def _refresh_update_status_text(self) -> None:
+        if self._update_status_state is None:
+            return
+        key, kwargs = self._update_status_state
+        fmt = dict(kwargs)
+        if key == "upd_failed" and not fmt.get("err"):
+            fmt["err"] = self._t(self._update_err_fallback)
+        self.lbl_update_status.setText(self._t(key, **fmt))
+
+    def _set_update_status_state(self, key: str, **kwargs: Any) -> None:
+        self._update_status_state = (key, dict(kwargs))
+        self._refresh_update_status_text()
+
+    def _set_update_prog_state(self, key: str, **kwargs: Any) -> None:
+        self._update_prog_state = (key, dict(kwargs))
+        self.lbl_update_prog.setText(self._t(key, **kwargs))
+
     def _retranslate_ui(self) -> None:
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            self._qt_translator = _install_qt_translator(app, self.lang, self._qt_translator)
+
         self.tabs.setTabText(0, self._t("tab_replays"))
         self.tabs.setTabText(1, self._t("tab_advanced"))
         self.tabs.setTabText(2, self._t("tab_settings"))
@@ -2061,6 +2170,16 @@ class MainWindow(QMainWindow):
         self.lbl_about_credit.setText(self._t("about_credit"))
 
         self._refresh_sync_pill_text()
+        if self._prog_title_state is not None:
+            key, kwargs = self._prog_title_state
+            self.lbl_prog_title.setText(self._t(key, **kwargs))
+        if self._prog_sub_state is not None:
+            key, kwargs = self._prog_sub_state
+            self.lbl_prog_sub.setText(self._t(key, **kwargs))
+        self._refresh_update_status_text()
+        if self._update_prog_state is not None:
+            key, kwargs = self._update_prog_state
+            self.lbl_update_prog.setText(self._t(key, **kwargs))
         self._update_counters()
 
     # =========================================================================
@@ -2138,16 +2257,18 @@ class MainWindow(QMainWindow):
         self._latest_update_info = None
         self.update_card.setVisible(True)
         self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold;")
-        self.lbl_update_status.setText(self._t("upd_checking"))
+        self._set_update_status_state("upd_checking")
+        self._update_prog_state = None
         self.update_notes_box.setVisible(False)
         self.update_progress.setVisible(False)
+        self.lbl_update_prog.setText("")
         self.lbl_update_prog.setVisible(False)
         self.btn_pull_update.setVisible(False)
         self.btn_cancel_update.setVisible(False)
         self.btn_open_release.setVisible(False)
         self.btn_check_update.setEnabled(False)
 
-        self._update_check_worker = UpdateCheckWorker(APP_VERSION, parent=self)
+        self._update_check_worker = UpdateCheckWorker(APP_VERSION, lang=self.lang, parent=self)
         self._update_check_worker.finished_signal.connect(self._on_update_check_done)
         self._update_check_worker.start()
 
@@ -2156,7 +2277,8 @@ class MainWindow(QMainWindow):
         self.btn_check_update.setEnabled(True)
         if not ok or info is None:
             self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
-            self.lbl_update_status.setText(self._t("upd_failed", err=err or "Unknown error"))
+            self._update_err_fallback = "err_unknown"
+            self._set_update_status_state("upd_failed", err=err or "")
             self.btn_open_release.setVisible(True)
             self._append_log(f"[Update] Check failed: {err}")
             return
@@ -2164,13 +2286,13 @@ class MainWindow(QMainWindow):
         self._latest_update_info = info
         if not info.has_update:
             self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #16a580;")
-            self.lbl_update_status.setText(self._t("upd_latest", ver=APP_VERSION))
+            self._set_update_status_state("upd_latest", ver=APP_VERSION)
             self.btn_open_release.setVisible(True)
             self._append_log(f"[Update] Up to date (v{APP_VERSION}, latest v{info.latest_version}).")
             return
 
         self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #16a580;")
-        self.lbl_update_status.setText(self._t("upd_available", latest=info.latest_version, cur=APP_VERSION))
+        self._set_update_status_state("upd_available", latest=info.latest_version, cur=APP_VERSION)
         if info.notes:
             self.update_notes_box.setPlainText(info.notes[:1200])
             self.update_notes_box.setVisible(True)
@@ -2180,7 +2302,7 @@ class MainWindow(QMainWindow):
             self.btn_pull_update.setVisible(True)
             self.btn_pull_update.setEnabled(True)
         else:
-            self.lbl_update_prog.setText(self._t("upd_dev_hint"))
+            self._set_update_prog_state("upd_dev_hint")
             self.lbl_update_prog.setVisible(True)
         self._append_log(
             f"[Update] New version v{info.latest_version} found (mode={info.update_mode}, "
@@ -2203,10 +2325,15 @@ class MainWindow(QMainWindow):
         self.btn_cancel_update.setEnabled(True)
         self.update_progress.setValue(0)
         self.update_progress.setVisible(True)
-        self.lbl_update_prog.setText(self._t("upd_downloading_unknown", done="0.0 MB"))
+        self._set_update_prog_state("upd_downloading_unknown", done="0.0 MB")
         self.lbl_update_prog.setVisible(True)
 
-        self._update_dl_worker = UpdateDownloadWorker(info.selected_asset, info.update_mode, parent=self)
+        self._update_dl_worker = UpdateDownloadWorker(
+            info.selected_asset,
+            info.update_mode,
+            lang=self.lang,
+            parent=self,
+        )
         self._update_dl_worker.progress_signal.connect(self._on_update_download_progress)
         self._update_dl_worker.finished_signal.connect(self._on_update_download_done)
         self._update_dl_worker.start()
@@ -2218,17 +2345,15 @@ class MainWindow(QMainWindow):
             pct = min(100, int(done * 100 / total))
             self.update_progress.setRange(0, 1000)
             self.update_progress.setValue(min(1000, int(done * 1000 / total)))
-            self.lbl_update_prog.setText(
-                self._t(
-                    "upd_downloading",
-                    done=self._format_bytes_mb(done),
-                    total=self._format_bytes_mb(total),
-                    pct=pct,
-                )
+            self._set_update_prog_state(
+                "upd_downloading",
+                done=self._format_bytes_mb(done),
+                total=self._format_bytes_mb(total),
+                pct=pct,
             )
         else:
             self.update_progress.setRange(0, 0)
-            self.lbl_update_prog.setText(self._t("upd_downloading_unknown", done=self._format_bytes_mb(done)))
+            self._set_update_prog_state("upd_downloading_unknown", done=self._format_bytes_mb(done))
 
     def _on_cancel_update(self) -> None:
         if self._update_dl_worker is not None and self._update_dl_worker.isRunning():
@@ -2243,26 +2368,27 @@ class MainWindow(QMainWindow):
 
         if cancelled:
             self.btn_pull_update.setEnabled(True)
-            self.lbl_update_prog.setText(self._t("upd_cancelled"))
+            self._set_update_prog_state("upd_cancelled")
             return
 
         if not ok or not pkg_path_str:
             self.btn_pull_update.setEnabled(True)
             self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
-            self.lbl_update_status.setText(self._t("upd_failed", err=err or "Download failed"))
+            self._update_err_fallback = "err_download_failed"
+            self._set_update_status_state("upd_failed", err=err or "")
             self._append_log(f"[Update] Download failed: {err}")
             return
 
         info = self._latest_update_info
         mode = info.update_mode if info is not None else "portable"
         self.update_progress.setValue(1000)
-        self.lbl_update_prog.setText(self._t("upd_applying"))
+        self._set_update_prog_state("upd_applying")
         QApplication.processEvents()
         try:
             from .updater import apply_downloaded_update
 
             self._save_settings()
-            apply_downloaded_update(Path(pkg_path_str), update_mode=mode, app_dir=PROJECT_ROOT)
+            apply_downloaded_update(Path(pkg_path_str), update_mode=mode, app_dir=PROJECT_ROOT, lang=self.lang)
             app = QApplication.instance()
             self.close()
             if app is not None:
@@ -2270,7 +2396,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.btn_pull_update.setEnabled(True)
             self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
-            self.lbl_update_status.setText(self._t("upd_failed", err=str(exc)))
+            self._update_err_fallback = "err_unknown"
+            self._set_update_status_state("upd_failed", err=localize_error_message(exc, self.lang))
             self._append_log(f"[Update] Apply failed: {exc}")
 
     def _on_open_release_page(self) -> None:
@@ -2488,7 +2615,13 @@ class MainWindow(QMainWindow):
         self._refresh_sync_pill_text()
         self.btn_sync_i18n.setEnabled(False)
         self.btn_sync_full.setEnabled(False)
-        self._sync_worker = AutoSyncWorker(gdir, self.data_dir, i18n_only=i18n_only, parent=self)
+        self._sync_worker = AutoSyncWorker(
+            gdir,
+            self.data_dir,
+            i18n_only=i18n_only,
+            lang=self.lang,
+            parent=self,
+        )
         self._sync_worker.log_signal.connect(self._append_log)
         self._sync_worker.finished_signal.connect(self._on_sync_finished)
         self._sync_worker.start()
@@ -2794,7 +2927,8 @@ class MainWindow(QMainWindow):
             show_damage_log=self.chk_damage_log.isChecked(),
         )
         self.progress_bar.setValue(0)
-        self.lbl_prog_title.setText(self._t("prog_preparing", n=len(items)))
+        self._set_prog_title_state("prog_preparing", n=len(items))
+        self._prog_sub_state = None
         self.lbl_prog_sub.setText(
             f"{cfg.resolved_output_size()[0]}×{cfg.resolved_output_size()[1]} · "
             f"{cfg.fps}fps · {cfg.resolved_speed_multiplier():g}×"
@@ -2819,10 +2953,12 @@ class MainWindow(QMainWindow):
         if self._render_worker is not None and self._render_worker.isRunning():
             self._render_worker.request_cancel()
             self.btn_stop.setEnabled(False)
-            self.lbl_prog_sub.setText(self._t("prog_stopping"))
+            self._set_prog_sub_state("prog_stopping")
 
     def _on_render_progress(self, pct: int, title: str, sub: str) -> None:
         self.progress_bar.setValue(pct)
+        self._prog_title_state = None
+        self._prog_sub_state = None
         self.lbl_prog_title.setText(title)
         self.lbl_prog_sub.setText(sub)
 
@@ -2845,14 +2981,16 @@ class MainWindow(QMainWindow):
         _trim_process_memory()
 
         if cancelled:
-            self.lbl_prog_title.setText(self._t("prog_stopped", ok=ok_count))
+            self._set_prog_title_state("prog_stopped", ok=ok_count)
+            self._prog_sub_state = None
             self.lbl_prog_sub.setText("")
         else:
             self.progress_bar.setValue(1000)
             if fail_count:
-                self.lbl_prog_title.setText(self._t("prog_done_fail", ok=ok_count, fail=fail_count))
+                self._set_prog_title_state("prog_done_fail", ok=ok_count, fail=fail_count)
             else:
-                self.lbl_prog_title.setText(self._t("prog_done", ok=ok_count))
+                self._set_prog_title_state("prog_done", ok=ok_count)
+            self._prog_sub_state = None
             self.lbl_prog_sub.setText(batch_dir.name if ok_count > 0 else "")
 
         if ok_count > 0 and batch_dir.is_dir() and self.chk_auto_open.isChecked():

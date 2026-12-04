@@ -24,6 +24,7 @@ import zipfile
 
 from . import __version__ as CURRENT_VERSION
 from .config import get_app_root, is_compiled_app, is_installed_app
+from .i18n import normalize_lang, tr
 
 
 GITHUB_OWNER = "starmiaoa"
@@ -124,8 +125,9 @@ def select_best_asset(
     return None, "manual"
 
 
-def _fetch_release_via_redirect(timeout: float, current_version: str) -> dict[str, object]:
+def _fetch_release_via_redirect(timeout: float, current_version: str, lang: str = "zh_CN") -> dict[str, object]:
     """当 GitHub API 触发匿名限流（403）时，通过 releases/latest 302 跳转兜底获取最新版本号。"""
+    code = normalize_lang(lang)
     req = urllib.request.Request(
         RELEASES_LATEST_WEB_URL,
         headers={"User-Agent": f"WoWs-Mini-Relpay-Ru/{current_version}"},
@@ -134,7 +136,7 @@ def _fetch_release_via_redirect(timeout: float, current_version: str) -> dict[st
         final_url = resp.geturl()
     m = re.search(r"/releases/tag/([^/?#]+)", final_url)
     if not m:
-        raise RuntimeError(f"无法从 GitHub 发布页解析最新版本号: {final_url}")
+        raise RuntimeError(tr(code, "upd_err_parse_tag", url=final_url))
     tag = m.group(1)
     ver_tag = tag if tag.lower().startswith("v") else f"v{tag}"
     dl_base = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}"
@@ -167,8 +169,10 @@ def check_for_updates(
     *,
     compiled: bool | None = None,
     installed: bool | None = None,
+    lang: str = "zh_CN",
 ) -> UpdateInfo:
     """查询 GitHub 最新 Release 并返回结构化更新信息。"""
+    code = normalize_lang(lang)
     req = urllib.request.Request(
         RELEASES_API_URL,
         headers={
@@ -182,15 +186,17 @@ def check_for_updates(
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
-                raise RuntimeError("GitHub API 返回格式异常。")
+                raise RuntimeError(tr(code, "upd_err_api_format"))
             data = parsed
     except urllib.error.HTTPError as exc:
         if exc.code in (403, 429):
-            data = _fetch_release_via_redirect(timeout=timeout, current_version=current_version)
+            data = _fetch_release_via_redirect(timeout=timeout, current_version=current_version, lang=code)
         else:
-            raise RuntimeError(f"GitHub 返回 HTTP {exc.code}: {exc.reason}") from exc
+            raise RuntimeError(tr(code, "upd_err_http", code=exc.code, reason=exc.reason)) from exc
+    except RuntimeError:
+        raise
     except Exception as exc:
-        raise RuntimeError(f"连接 GitHub 失败: {exc}") from exc
+        raise RuntimeError(tr(code, "upd_err_connect", err=exc)) from exc
 
     tag = str(data.get("tag_name") or "").strip()
     latest_ver = tag.lstrip("vV").strip() or "0.0.0"
@@ -235,8 +241,10 @@ def download_release_asset(
     timeout: float = 30.0,
     progress_callback: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    lang: str = "zh_CN",
 ) -> Path:
     """流式下载 Release 更新包，支持实时字节进度与安全取消。"""
+    code = normalize_lang(lang)
     target_dir = dest_dir or Path(tempfile.mkdtemp(prefix="wows_minimap_upd_"))
     target_dir.mkdir(parents=True, exist_ok=True)
     final_path = target_dir / asset.name
@@ -254,7 +262,7 @@ def download_release_asset(
             with part_path.open("wb") as fh:
                 while True:
                     if cancel_check is not None and cancel_check():
-                        raise UpdateCancelledError("已取消更新下载。")
+                        raise UpdateCancelledError(tr(code, "upd_err_cancelled"))
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -263,7 +271,7 @@ def download_release_asset(
                     if progress_callback is not None:
                         progress_callback(downloaded, total)
         if downloaded <= 0:
-            raise RuntimeError("下载文件为空，请稍后重试。")
+            raise RuntimeError(tr(code, "upd_err_empty_download"))
         part_path.replace(final_path)
         return final_path
     except BaseException:
@@ -271,30 +279,32 @@ def download_release_asset(
         raise
 
 
-def validate_downloaded_package(pkg_path: Path, update_mode: str) -> None:
+def validate_downloaded_package(pkg_path: Path, update_mode: str, lang: str = "zh_CN") -> None:
     """校验下载完成的安装包或便携压缩包完整性。"""
+    code = normalize_lang(lang)
     if not pkg_path.is_file() or pkg_path.stat().st_size <= 0:
-        raise RuntimeError(f"更新文件不存在或为空: {pkg_path}")
+        raise RuntimeError(tr(code, "upd_err_missing_file", path=pkg_path))
     if update_mode == "installer" or pkg_path.suffix.lower() == ".exe":
         with pkg_path.open("rb") as fh:
             if fh.read(2) != b"MZ":
-                raise RuntimeError("下载的安装包格式异常（非有效 Windows 可执行文件）。")
+                raise RuntimeError(tr(code, "upd_err_invalid_exe"))
         return
     if pkg_path.suffix.lower() == ".zip":
         with zipfile.ZipFile(pkg_path, "r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                raise RuntimeError(f"下载的压缩包已损坏: {bad}")
+                raise RuntimeError(tr(code, "upd_err_corrupt_zip", name=bad))
             names = zf.namelist()
             if not any(Path(n).name.lower() == "wows-mini-relpay-ru.exe" for n in names):
-                raise RuntimeError("压缩包内未找到 WoWs-Mini-Relpay-Ru.exe。")
+                raise RuntimeError(tr(code, "upd_err_zip_no_exe"))
 
 
-def _locate_extracted_app_dir(extract_root: Path) -> Path:
+def _locate_extracted_app_dir(extract_root: Path, lang: str = "zh_CN") -> Path:
+    code = normalize_lang(lang)
     for cand in extract_root.rglob("WoWs-Mini-Relpay-Ru.exe"):
         if cand.is_file():
             return cand.parent
-    raise RuntimeError("解压后的更新目录中未找到 WoWs-Mini-Relpay-Ru.exe。")
+    raise RuntimeError(tr(code, "upd_err_extract_no_exe"))
 
 
 def prepare_portable_update_script(
@@ -302,8 +312,10 @@ def prepare_portable_update_script(
     app_dir: Path,
     parent_pid: int,
     exe_name: str = "WoWs-Mini-Relpay-Ru.exe",
+    lang: str = "zh_CN",
 ) -> Path:
     """解压便携版 ZIP 并生成 UTF-8 PowerShell 覆盖升级脚本（完整兼容中文路径，保留 data/ 与 output/）。"""
+    code = normalize_lang(lang)
     staging_root = zip_path.parent
     extract_dir = staging_root / "extracted"
     if extract_dir.exists():
@@ -313,7 +325,7 @@ def prepare_portable_update_script(
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(extract_dir)
 
-    src_app_dir = _locate_extracted_app_dir(extract_dir)
+    src_app_dir = _locate_extracted_app_dir(extract_dir, lang=code)
     ps_script = staging_root / "apply_update.ps1"
 
     def _ps_quote(p: Path | str) -> str:
@@ -363,11 +375,17 @@ Remove-Item -Path $staging -Recurse -Force -ErrorAction SilentlyContinue
     return ps_script
 
 
-def apply_downloaded_update(pkg_path: Path, update_mode: str, app_dir: Path | None = None) -> None:
+def apply_downloaded_update(
+    pkg_path: Path,
+    update_mode: str,
+    app_dir: Path | None = None,
+    lang: str = "zh_CN",
+) -> None:
     """触发下载好的更新包执行安装或便携覆盖升级（调用方随后应立即退出主进程）。"""
-    validate_downloaded_package(pkg_path, update_mode)
+    code = normalize_lang(lang)
+    validate_downloaded_package(pkg_path, update_mode, lang=code)
     if sys.platform != "win32":
-        raise RuntimeError("快速拉取更新仅支持 Windows 平台。")
+        raise RuntimeError(tr(code, "upd_err_win_only"))
 
     creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
     if update_mode == "installer":
@@ -389,6 +407,7 @@ def apply_downloaded_update(pkg_path: Path, update_mode: str, app_dir: Path | No
             zip_path=pkg_path,
             app_dir=target_dir,
             parent_pid=os.getpid(),
+            lang=code,
         )
         subprocess.Popen(
             [
@@ -406,4 +425,4 @@ def apply_downloaded_update(pkg_path: Path, update_mode: str, app_dir: Path | No
         )
         return
 
-    raise RuntimeError(f"当前运行模式不支持自动覆盖更新: {update_mode}")
+    raise RuntimeError(tr(code, "upd_err_unsupported_mode", mode=update_mode))
