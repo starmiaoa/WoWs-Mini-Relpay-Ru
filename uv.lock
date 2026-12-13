@@ -294,6 +294,21 @@ wheels = [
 ]
 
 [[package]]
+name = "pyooz"
+version = "0.0.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/97/95/025dc21dbfe92855d6ab7b3c960159a682f647f71ac748714f0512695af6/pyooz-0.0.8.tar.gz", hash = "sha256:98916331773493764483bc6448c9c6166bf2440939abe77cd140509038cc3adf", size = 734484, upload-time = "2023-01-07T04:22:53.686Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/79/a2/4d05fe3143bec2015905f2becacc41326da1d04488ddf3266abbba0bc514/pyooz-0.0.8-cp38-abi3-macosx_10_9_universal2.whl", hash = "sha256:7fd7b26bf34a293e2414b6361c16c4dff80c3ba0494fb89e85024c5fd136af61", size = 110462, upload-time = "2023-01-07T04:22:44.736Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/4d/cb6b157efdb2728c4ce93b1900292afc8659d71d5bf3675e8591138e5098/pyooz-0.0.8-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:193a87c7cd75f75890526503fe67d9160428e47086b42a3aaa092042b71cd406", size = 240348, upload-time = "2023-01-07T04:22:46.381Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/47/b62dc161151e7835d1a8cbd295ae9f8f27a1bff261fdb098bf5eb1991181/pyooz-0.0.8-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:2359d5183388ec89561a3b2358c5533570da352d1e1af4290a932c8d0cf1ec9e", size = 226790, upload-time = "2023-01-07T04:22:47.827Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/07/65a515f72a5c80f962e3858ac3430497e1cb729cd770ec8986a61482f12a/pyooz-0.0.8-cp38-abi3-musllinux_1_1_aarch64.whl", hash = "sha256:a96e102b3c355dbc9e0203446c3f27108f22b95a6e863c6bfbd996eaa05c48a2", size = 790567, upload-time = "2023-01-07T04:22:48.877Z" },
+    { url = "https://files.pythonhosted.org/packages/31/8f/a41210ff522eb421fb7e6d7204d0eec8fc6aadaab5f2bb6d84b1a88609c0/pyooz-0.0.8-cp38-abi3-musllinux_1_1_x86_64.whl", hash = "sha256:61e50be91d4188e0a24fabf8ccf17063610e572231335f6c673174a9afd5a419", size = 772649, upload-time = "2023-01-07T04:22:50.083Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/5d/767b4cea8a864c558dad4df0ce3282abbc4d462dac415014bccd10605527/pyooz-0.0.8-cp38-abi3-win_amd64.whl", hash = "sha256:9c0f22b8bec3277f807215a6256bdc6b77375e4d01067dfb580422c35b1d2d65", size = 39468, upload-time = "2023-01-07T04:22:51.148Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/7d/abb711a5ea7f4df5069e76eac938a3acde704a983fd839f9b3ad4b4bea9b/pyooz-0.0.8-cp38-abi3-win_arm64.whl", hash = "sha256:8b3aa6e87f993640ddf0d0f7969b807e3b205767f27c6b66bd15b5036b3a2ba6", size = 33817, upload-time = "2023-01-07T04:22:52.526Z" },
+]
+
+[[package]]
 name = "pyside6-essentials"
 version = "6.12.0"
 source = { registry = "https://pypi.org/simple" }
@@ -338,13 +353,14 @@ wheels = [
 
 [[package]]
 name = "wows-mini-relpay-ru"
-version = "0.2.3"
+version = "0.2.4"
 source = { editable = "." }
 dependencies = [
     { name = "imageio-ffmpeg" },
     { name = "msgpack" },
     { name = "pillow" },
     { name = "pycryptodome" },
+    { name = "pyooz" },
     { name = "pyside6-essentials" },
     { name = "zhconv" },
 ]
@@ -365,6 +381,7 @@ requires-dist = [
     { name = "ordered-set", marker = "extra == 'dev'", specifier = ">=4.1.0" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "pycryptodome", specifier = ">=3.20.0" },
+    { name = "pyooz", specifier = ">=0.0.8" },
     { name = "pyside6-essentials", specifier = ">=6.12.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "zhconv", specifier = ">=1.4.3" },

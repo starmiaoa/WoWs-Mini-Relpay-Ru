@@ -40,7 +40,8 @@ SPECIES_ZH = {
 # 标准俄服回放文件名格式:
 #   20261121_164854_PFSC211-La-Rochelle_47_Sleeping_Giant.korablireplay
 #   20261120_192217_PRSD110-Pr-24-Khabarovsk_35_NE_north_winter.korablireplay
-_RE_STANDARD = re.compile(r"^(\d{8})_(\d{6})_([A-Z]{2,5}\d{3})-(.+?)_(\d{2}_.+)$")
+#   20261212_202913_PGSC209-Freya_r01_military_navigation.korablireplay
+_RE_STANDARD = re.compile(r"^(\d{8})_(\d{6})_([A-Z]{2,5}\d{3})-(.+)_([a-zA-Z]?\d{2}_.+)$")
 _RE_GENERIC_MAP = re.compile(r"^(\d{8})_(\d{6})_([A-Z]{2,5}\d{3})-([^_]+)_(.+)$")
 _RE_DATE_ONLY = re.compile(r"^(\d{8})_(\d{6})_")
 

@@ -123,6 +123,8 @@ def classify_aircraft_minimap_icon(entry: Any, params: dict[str, Any]) -> tuple[
     is_consumable = ("consumable" in sub_set) and (not is_airsupport)
     is_smoke = "smoke" in sub_set
     is_spy = "spy" in sub_set
+    is_patrol = "patrol" in sub_set
+    is_interceptor = "interceptor" in sub_set
     is_upgrade = bool(_attr(entry, "isUpgraded") or _attr(entry, "isModified"))
 
     bomb_name = _attr(entry, "bombName")
@@ -148,9 +150,13 @@ def classify_aircraft_minimap_icon(entry: Any, params: dict[str, Any]) -> tuple[
     else:
         base = "auxiliary"
 
-    # 极少数测试拦截机带 airsupport + Fighter，官方无 airsupport_fighter_*.svg，归为巡逻战斗机图标
+    # 27.1+ 法系新航母支持巡逻战斗机 (airsupport_fighter_he_patrol) 与支援拦截机 (airsupport_fighter_upgrade)；
+    # 其余无 patrol/interceptor 标记的 airsupport + Fighter 仍归为巡逻战斗机图标
     if is_airsupport and base == "fighter":
-        return "consumables_fighter", True, True
+        if is_interceptor:
+            return "airsupport_fighter_upgrade", False, True
+        if not is_patrol:
+            return "consumables_fighter", True, True
 
     prefix = "consumables_" if is_consumable else ("airsupport_" if is_airsupport else "")
 
@@ -184,6 +190,8 @@ def classify_aircraft_minimap_icon(entry: Any, params: dict[str, Any]) -> tuple[
         postfix = "_smoker"
     elif is_spy:
         postfix = "_spy"
+    elif is_patrol:
+        postfix = "_patrol"
 
     return f"{prefix}{base}{ammo_post}{postfix}", is_consumable, is_airsupport
 

@@ -219,9 +219,10 @@ def main(argv: list[str] | None = None) -> int:
         "--windows-console-mode=disable",
         "--enable-plugin=pyside6",
         "--include-qt-plugins=platforms,styles,imageformats",
-        # 显式编译完整业务包（确保 GUI 懒加载的 parser/renderer/sync 子模块全部编入原生 C）
+        # 显式编译完整业务包（确保 GUI 懒加载的 parser/renderer/sync 子模块与 pyooz Oodle 解码器全部编入原生 C）
         "--include-package=korabli_minimap",
         "--include-package=Crypto.Cipher",
+        "--include-module=ooz",
         "--include-package-data=imageio_ffmpeg",
         "--include-package-data=zhconv",
         f"--include-data-files={icon_path}=app_icon.ico",

@@ -877,16 +877,34 @@ class ReplayRowDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-def _is_version_assets_complete(data_dir: Path, short_version: str) -> bool:
-    """检查指定版本缓存是否包含最新完整资产（飞机、勋带/消耗品目录与官方图标）。"""
+def _is_version_assets_complete(
+    data_dir: Path,
+    short_version: str,
+    expected_build: str | None = None,
+) -> bool:
+    """检查指定版本缓存是否包含最新完整资产（飞机、组件定义、勋带/消耗品目录、非空消耗品图标及 build 一致性）。"""
     ver_dir = Path(data_dir) / "versions" / short_version
-    return (
-        (ver_dir / "manifest.json").is_file()
+    manifest_path = ver_dir / "manifest.json"
+    cons_dir = ver_dir / "icons" / "consumables"
+    if not (
+        manifest_path.is_file()
         and (ver_dir / "aircrafts.json").is_file()
         and (ver_dir / "consumable_catalog.json").is_file()
+        and (ver_dir / "entity_defs" / "components.xml").is_file()
         and (ver_dir / "icons" / "ribbons").is_dir()
-        and (ver_dir / "icons" / "consumables").is_dir()
-    )
+        and cons_dir.is_dir()
+        and any(cons_dir.glob("*.png"))
+    ):
+        return False
+    if expected_build:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cached_build = str(manifest.get("build") or "").strip()
+            if cached_build and cached_build != expected_build:
+                return False
+        except Exception:
+            return False
+    return True
 
 
 class AutoSyncWorker(QThread):
@@ -947,6 +965,7 @@ class BatchRenderWorker(QThread):
         data_dir: Path,
         output_root: Path,
         selected_game_dir: Path | None,
+        candidate_game_dirs: list[Path] | None = None,
         export_keyframes: bool = False,
         parent: QObject | None = None,
     ) -> None:
@@ -957,6 +976,7 @@ class BatchRenderWorker(QThread):
         self.data_dir = data_dir
         self.output_root = output_root
         self.selected_game_dir = selected_game_dir
+        self.candidate_game_dirs = list(candidate_game_dirs or [])
         self.export_keyframes = export_keyframes
         self._cancelled = False
 
@@ -967,34 +987,52 @@ class BatchRenderWorker(QThread):
         from .extractor.sync import sync_client_data
 
         synced = set(list_synced_versions(self.data_dir))
-        if not self.selected_game_dir or not self.selected_game_dir.is_dir():
+        search_dirs: list[Path] = []
+        seen_dirs: set[str] = set()
+        for cand in [self.selected_game_dir, *self.candidate_game_dirs]:
+            if cand is None or not cand.is_dir():
+                continue
+            key = str(cand).lower()
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                search_dirs.append(cand)
+        if not search_dirs:
             return
+
         if not synced:
             self.progress_signal.emit(
                 0,
                 tr(self.lang, "prog_first_sync"),
                 tr(self.lang, "prog_first_sync_sub"),
             )
-            self.log_signal.emit(f"[AutoSync] {self.selected_game_dir}")
-            sync_client_data(game_dir=self.selected_game_dir, data_dir=self.data_dir)
-            return
+            self.log_signal.emit(f"[AutoSync] {search_dirs[0]}")
+            sync_client_data(game_dir=search_dirs[0], data_dir=self.data_dir)
+            synced = set(list_synced_versions(self.data_dir))
         try:
             meta = read_replay_meta_only(replay_path)
             raw_ver = str(meta.get("clientVersionFromExe") or meta.get("clientVersionFromXml") or "")
             if not raw_ver:
                 return
             short_ver = normalize_short_version(raw_ver)
-            if short_ver in synced and _is_version_assets_complete(self.data_dir, short_ver):
-                return
-            cinfo = locate_client(self.selected_game_dir)
-            if cinfo.short_version == short_ver:
-                self.progress_signal.emit(
-                    0,
-                    tr(self.lang, "prog_ver_sync", ver=short_ver),
-                    tr(self.lang, "prog_wait"),
-                )
-                self.log_signal.emit(f"[AutoSync] v{short_ver}")
-                sync_client_data(game_dir=self.selected_game_dir, data_dir=self.data_dir)
+            # 按候选客户端列表（含正式服与 PT 服）查找匹配版本，兼容跨服拖入回放
+            for gdir in search_dirs:
+                try:
+                    cinfo = locate_client(gdir)
+                except Exception:
+                    continue
+                if cinfo.short_version == short_ver:
+                    if short_ver in synced and _is_version_assets_complete(
+                        self.data_dir, short_ver, expected_build=cinfo.build
+                    ):
+                        return
+                    self.progress_signal.emit(
+                        0,
+                        tr(self.lang, "prog_ver_sync", ver=short_ver),
+                        tr(self.lang, "prog_wait"),
+                    )
+                    self.log_signal.emit(f"[AutoSync] v{short_ver} ({gdir})")
+                    sync_client_data(game_dir=gdir, data_dir=self.data_dir)
+                    return
         except Exception:
             pass
 
@@ -2578,7 +2616,9 @@ class MainWindow(QMainWindow):
 
         synced = set(list_synced_versions(self.data_dir))
         matched = next((c for c in self.discovered_clients if str(c.game_dir).lower() == str(gdir).lower()), None)
-        if matched and matched.short_version in synced and _is_version_assets_complete(self.data_dir, matched.short_version):
+        if matched and matched.short_version in synced and _is_version_assets_complete(
+            self.data_dir, matched.short_version, expected_build=matched.build
+        ):
             self._reload_store_cache(preferred_version=matched.short_version)
             self._sync_status_state = ("ready", matched.short_version)
             self._refresh_sync_pill_text()
@@ -2940,6 +2980,7 @@ class MainWindow(QMainWindow):
             data_dir=self.data_dir,
             output_root=out_root,
             selected_game_dir=self._current_game_dir(),
+            candidate_game_dirs=[c.game_dir for c in self.discovered_clients],
             export_keyframes=self.chk_keyframes.isChecked(),
             parent=self,
         )

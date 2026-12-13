@@ -198,6 +198,79 @@ class EntityDefinitions:
             self.entities_by_id[idx] = ent_def
             self.entities_by_name[ent_name] = ent_def
 
+        # 加载 BigWorld Entity Components（scripts/components.xml + component_defs/*.def）：
+        # 组件 ClientMethods 按 components.xml 与声明顺序追加在宿主实体基础方法之后，
+        # 不改变宿主实体原有基础方法 ID (0..N-1)，可无错误解码如 MotivatorComponent / AvatarMatchmakerComponent。
+        self._load_component_methods()
+
+    def _load_component_methods(self) -> None:
+        comp_xml = self.defs_dir / "components.xml"
+        comp_defs_dir = self.defs_dir / "component_defs"
+        if not comp_xml.is_file() or not comp_defs_dir.is_dir():
+            return
+        try:
+            root = ET.fromstring(comp_xml.read_bytes())
+        except Exception:
+            return
+
+        for child in root:
+            comp_name = child.tag.strip()
+            cpath = comp_defs_dir / f"{comp_name}.def"
+            if not cpath.is_file():
+                continue
+            try:
+                croot = ET.fromstring(cpath.read_bytes())
+            except Exception:
+                continue
+            of_ent = croot.find("ofEntity")
+            if of_ent is None:
+                continue
+            targets = [e.tag.strip() for e in of_ent if e.tag]
+            if not targets:
+                continue
+            cm_el = croot.find("ClientMethods")
+            if cm_el is None:
+                continue
+
+            comp_methods: list[MethodDef] = []
+            for m in cm_el:
+                mname = m.tag.strip()
+                args: list[MethodArgDef] = []
+                args_container = m.find("Args")
+                if args_container is not None:
+                    for a in args_container:
+                        args.append(
+                            MethodArgDef(
+                                name=a.tag.strip(),
+                                bw_type=self.registry.parse_type_element(a, name_hint=a.tag.strip()),
+                            )
+                        )
+                else:
+                    for idx_a, a in enumerate(m.findall("Arg")):
+                        args.append(
+                            MethodArgDef(
+                                name=f"arg{idx_a}",
+                                bw_type=self.registry.parse_type_element(a, name_hint=f"arg{idx_a}"),
+                            )
+                        )
+                hdr_el = m.find("VariableLengthHeaderSize")
+                hdr_txt = (hdr_el.text or "").strip() if hdr_el is not None else ""
+                hdr_sz = int(hdr_txt) if hdr_txt.isdigit() else 1
+                comp_methods.append(MethodDef(name=mname, args=tuple(args), header_size=hdr_sz))
+
+            if not comp_methods:
+                continue
+
+            for tname in targets:
+                ent = self.entities_by_name.get(tname)
+                if ent is None:
+                    continue
+                for mdef in comp_methods:
+                    mid = len(ent.client_methods)
+                    ent.client_methods.append(mdef)
+                    if mdef.name not in ent.method_by_name:
+                        ent.method_by_name[mdef.name] = mid
+
     def _collect_sections(
         self,
         xml_path: Path,

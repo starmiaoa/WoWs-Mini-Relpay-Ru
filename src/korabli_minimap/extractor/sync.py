@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import xml.etree.ElementTree as ET
 import zipfile
@@ -79,7 +80,7 @@ def _parse_space_settings(xml_bytes: bytes) -> dict[str, Any]:
 
 
 def _extract_entity_defs(vfs: KorabliVFS, target_dir: Path) -> int:
-    """提取 scripts/entities.xml 及全部 scripts/entity_defs/** 文件。"""
+    """提取 scripts/entities.xml、scripts/entity_defs/** 以及组件定义 scripts/components.xml 与 component_defs/**。"""
     target_dir.mkdir(parents=True, exist_ok=True)
     count = 0
 
@@ -90,6 +91,17 @@ def _extract_entity_defs(vfs: KorabliVFS, target_dir: Path) -> int:
     for entry in vfs.list_prefix("scripts/entity_defs/"):
         rel = entry.path[len("scripts/entity_defs/") :]
         out_path = target_dir / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(vfs.read_bytes(entry.path))
+        count += 1
+
+    if vfs.exists("scripts/components.xml"):
+        (target_dir / "components.xml").write_bytes(vfs.read_bytes("scripts/components.xml"))
+        count += 1
+
+    for entry in vfs.list_prefix("scripts/component_defs/"):
+        rel = entry.path[len("scripts/component_defs/") :]
+        out_path = target_dir / "component_defs" / rel
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(vfs.read_bytes(entry.path))
         count += 1
@@ -350,16 +362,40 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
         (ribbons_out / rel).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
         extracted += 1
 
-    # 官方消耗品高清图标：仅提取 consumable_*_0.png（120x120 HiDPI，含可用与 _empty）
+    # 官方消耗品高清图标：
+    # - 26.x 及之前提供预光栅化 consumable_*_0.png（120x120 HiDPI，含可用与 _empty）
+    # - 27.1+ 移除 *_0.png，改为 ISFP comp_type=7 (Oodle) 压缩的 consumable_*.dds，解码并转为同名 *_0.png
     cons_prefix = "gui/consumables_dds_scale/"
     cons_out = icons_dir / "consumables"
     cons_out.mkdir(parents=True, exist_ok=True)
+    extracted_cons_names: set[str] = set()
+    dds_entries = []
     for entry in vfs.list_prefix(cons_prefix):
         filename = Path(entry.path).name
-        if not (filename.startswith("consumable_") and filename.endswith("_0.png")):
+        if not filename.startswith("consumable_"):
             continue
-        (cons_out / filename).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
-        extracted += 1
+        if filename.endswith("_0.png"):
+            (cons_out / filename).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
+            extracted_cons_names.add(filename.lower())
+            extracted += 1
+        elif filename.lower().endswith(".dds"):
+            dds_entries.append((entry, filename))
+
+    if dds_entries:
+        from PIL import Image
+
+        for entry, filename in dds_entries:
+            out_png_name = f"{filename[:-4]}_0.png"
+            if out_png_name.lower() in extracted_cons_names:
+                continue
+            try:
+                dds_bytes = vfs.read_bytes(entry.path, verify_crc=True)
+                with Image.open(io.BytesIO(dds_bytes)) as im:
+                    im.convert("RGBA").save(cons_out / out_png_name, format="PNG")
+                extracted_cons_names.add(out_png_name.lower())
+                extracted += 1
+            except Exception:
+                continue
 
     return extracted
 

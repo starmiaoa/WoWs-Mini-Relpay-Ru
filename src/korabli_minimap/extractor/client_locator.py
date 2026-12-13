@@ -121,9 +121,11 @@ def _probe_build_version_from_idx(idx_dir: Path, pkg_dir: Path, build: str) -> s
         if not vfs.exists("scripts/entity_defs/Account.def"):
             return None
         text = vfs.read_bytes("scripts/entity_defs/Account.def").decode("utf-8", errors="ignore")
-        m = re.search(rf"<curVersion_(\d+)_(\d+)_(\d+)_{re.escape(build)}>", text)
+        # 兼容三段（curVersion_26_12_0_8873943）及 27.1+ 两段（curVersion_27_1_8875232）版本哨兵
+        m = re.search(rf"<curVersion_(\d+)_(\d+)(?:_(\d+))?_{re.escape(build)}>", text)
         if m:
-            return f"{m.group(1)}.{m.group(2)}.{m.group(3)}.0.{build}"
+            patch = m.group(3) if m.group(3) is not None else "0"
+            return f"{m.group(1)}.{m.group(2)}.{patch}.0.{build}"
     except Exception:
         return None
     return None
@@ -202,7 +204,7 @@ def locate_client(game_dir: Path | str, preferred_build: str | None = None) -> K
 def _classify_channel(game_dir: Path, game_id: str, hint: str = "") -> tuple[str, str]:
     """区分俄服正式服 (live) 与公测服 (pt)。"""
     combined = f"{game_id} {hint} {game_dir.name}".upper()
-    pt_markers = (".PT", "_PT", " PT", "PT.", "PUBLIC_TEST", "TEST", "TST")
+    pt_markers = (".RPT", "RPT.", ".PT", "_PT", " PT", "PT.", "PUBLIC_TEST", "TEST", "TST")
     if any(m in combined for m in pt_markers):
         return "pt", "PT测试服"
     return "live", "正式服"
@@ -212,7 +214,7 @@ def _is_lesta_korabli_client(info: KorabliClientInfo, allow_unbranded: bool = Fa
     """校验是否为俄服 Mir Korabley / Lesta 客户端（排除 WG 其他区服目录误扫）。"""
     pub = info.publisher.lower()
     gid = info.game_id.upper()
-    if "lesta" in pub or gid.startswith("MK.") or ".RU." in gid or ".PT." in gid:
+    if "lesta" in pub or gid.startswith("MK.") or ".RU." in gid or ".PT." in gid or ".RPT." in gid:
         return True
     if (info.game_dir / "Korabli.exe").is_file() or (info.game_dir / "korabli.exe").is_file():
         return True

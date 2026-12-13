@@ -117,111 +117,204 @@ def _decode_consumables_blob(blob: Any) -> list[tuple[int, int, int, bool, float
     return out
 
 
-def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
-    """解析俄服 0x1d (ArenaState / BattleRoster) 中的 zlib + msgpack 全员名单。
+def _find_max_hp_backward(kv: dict[int, Any], start_key: int, max_steps: int = 6) -> int:
+    """从 name 前一槽位向前扫描，找到首个非 bool 整数 maxHealth（兼容 27.1.0 插入 missions 字典等偏移）。"""
+    for offset in range(max_steps):
+        k = start_key - offset
+        if k < 0:
+            break
+        val = kv.get(k)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1000:
+            return val
+    return 0
 
-    采用结构锚点自动对齐字段键位（兼容 26.11.1 的 42 键、26.12.0 新增 masteryTier 后的 43 键，
-    以及未来俄服增删字母序玩家字段时的键位偏移）。
+
+def _decode_0x1d_roster_streams(payload: bytes) -> list[tuple[list[Any], bool]]:
+    """从 0x1d 包提取全部名单流（playersStates 真人 + botsStates 机器人），返回 [(entries_list, is_bot_stream), ...]。
+
+    俄服标准 0x1d 布局：
+      <Q arenaUniqueID (8B) + <B teamBuildTypeId (1B)
+      随后连续 5 段 (<I comp_len + zlib(msgpack))：
+        #0 preBattlesInfo (dict)
+        #1 playersStates  (list[list[[key, val]]])
+        #2 botsStates     (list[list[[key, val]]])
+        #3 observersStates / #4 buildings
+    当测试固件或未来版本头部变化时，自动回退为顺序扫描全部不重叠的 zlib+msgpack 列表流。
     """
+    # 快速精确路径：严格按 9 字节头 + 长度前缀解出全部 5 段
+    if len(payload) > 13:
+        off = 9
+        framed_streams: list[Any] = []
+        framed_ok = True
+        for _ in range(5):
+            if off + 4 > len(payload):
+                framed_ok = False
+                break
+            (clen,) = struct.unpack_from("<I", payload, off)
+            off += 4
+            if clen <= 0 or off + clen > len(payload):
+                framed_ok = False
+                break
+            chunk = payload[off : off + clen]
+            off += clen
+            try:
+                dec = zlib.decompress(chunk)
+                unp = msgpack.unpackb(dec, raw=False, strict_map_key=False)
+                framed_streams.append(unp)
+            except Exception:
+                framed_ok = False
+                break
+        if framed_ok and off == len(payload) and len(framed_streams) >= 3:
+            out: list[tuple[list[Any], bool]] = []
+            for stream_idx in (1, 2):
+                st_obj = framed_streams[stream_idx]
+                if isinstance(st_obj, list) and st_obj and isinstance(st_obj[0], list):
+                    out.append((st_obj, stream_idx == 2))
+            if out:
+                return out
+
+    # 回退扫描路径：兼容精简单元测试载荷或未来头部长度微调（提取全部不重叠列表流）
+    out_fallback: list[tuple[list[Any], bool]] = []
     idx = 0
-    best_list: list[Any] | None = None
     while idx < len(payload):
         pos = payload.find(b"\x78", idx)
         if pos == -1:
             break
         try:
-            dec = zlib.decompress(payload[pos:])
-            if len(dec) > 500:
+            dobj = zlib.decompressobj()
+            dec = dobj.decompress(payload[pos:])
+            consumed = len(payload) - pos - len(dobj.unused_data)
+            if len(dec) > 100:
                 unp = msgpack.unpackb(dec, raw=False, strict_map_key=False)
-                if isinstance(unp, list) and len(unp) >= 2 and isinstance(unp[0], list):
-                    best_list = unp
-                    break
+                if (
+                    isinstance(unp, list)
+                    and len(unp) >= 1
+                    and isinstance(unp[0], list)
+                    and unp[0]
+                    and isinstance(unp[0][0], (list, tuple))
+                    and len(unp[0][0]) == 2
+                ):
+                    out_fallback.append((unp, len(out_fallback) >= 1))
+                    idx = pos + max(2, consumed)
+                    continue
             idx = pos + 2
         except Exception:
             idx = pos + 1
+    return out_fallback
 
-    if not best_list:
+
+def _extract_roster_from_0x1d(payload: bytes) -> list[dict[str, Any]]:
+    """解析俄服 0x1d (ArenaState / BattleRoster) 中的 zlib + msgpack 全员名单（含真人与机器人）。
+
+    采用结构锚点自动对齐字段键位（兼容 26.11.1 的 42 键、26.12.0 新增 masteryTier 后的 43 键、
+    27.1.0 新增 missions 字典后的 44 键，以及 PT / 联合作战中的 botsStates 33 键机器人流）。
+    """
+    roster_streams = _decode_0x1d_roster_streams(payload)
+    if not roster_streams:
         return []
 
     players: list[dict[str, Any]] = []
-    for raw_item in best_list:
-        if not isinstance(raw_item, list):
-            continue
-        kv: dict[int, Any] = {}
-        for pair in raw_item:
-            if isinstance(pair, (list, tuple)) and len(pair) == 2 and isinstance(pair[0], int):
-                kv[int(pair[0])] = pair[1]
-        if not kv:
-            continue
+    seen_vids: set[int] = set()
+    for entries_list, is_bot_stream in roster_streams:
+        for raw_item in entries_list:
+            if not isinstance(raw_item, list):
+                continue
+            kv: dict[int, Any] = {}
+            for pair in raw_item:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2 and isinstance(pair[0], int):
+                    kv[int(pair[0])] = pair[1]
+            if not kv:
+                continue
 
-        # 锚点 1（尾部）: shipConfigDump = msgpack.ExtType（26.11.1 为 37，26.12.0 为 38）
-        ext_key: int | None = None
-        for k, v in kv.items():
-            if isinstance(v, msgpack.ExtType):
-                ext_key = k
-                break
-        if ext_key is None:
+            # 锚点 1（尾部）: shipConfigDump = msgpack.ExtType（真人 37/38/39，机器人 28）
+            ext_key: int | None = None
             for k, v in kv.items():
-                if isinstance(v, dict) and ("hull" in v or "artillery" in v):
-                    ext_key = k + 1
+                if isinstance(v, msgpack.ExtType):
+                    ext_key = k
                     break
-        if ext_key is None:
-            ext_key = 37
+            if ext_key is None:
+                for k, v in kv.items():
+                    if isinstance(v, dict) and ("hull" in v or "artillery" in v):
+                        ext_key = k + 1
+                        break
+            if ext_key is None:
+                ext_key = 28 if is_bot_stream else 37
 
-        vehicle_id = _safe_int(kv.get(ext_key + 1), 0)
-        if vehicle_id <= 0:
-            continue
-        ship_params_id = _safe_int(kv.get(ext_key + 2), 0) or _safe_int(kv.get(ext_key + 3), 0)
-        team_id = _safe_int(kv.get(ext_key + 4), 0)
+            vehicle_id = _safe_int(kv.get(ext_key + 1), 0)
+            if vehicle_id <= 0 or vehicle_id in seen_vids:
+                continue
+            seen_vids.add(vehicle_id)
 
-        # 锚点 2（中部）: playerMode = {'playerModeType': ..., 'observedTeamId': ...}（26.11.1 为 31，26.12.0 为 32）
-        pm_key: int | None = None
-        for k, v in kv.items():
-            if isinstance(v, dict) and "playerModeType" in v:
-                pm_key = k
-                break
-        if pm_key is None:
-            pm_key = 31
+            ship_params_id = _safe_int(kv.get(ext_key + 2), 0) or _safe_int(kv.get(ext_key + 3), 0)
+            team_id = _safe_int(kv.get(ext_key + 4), 0)
+            account_db_id = _safe_int(kv.get(0), 0)
 
-        max_hp = _safe_int(kv.get(pm_key - 2), 0)
-        raw_name = kv.get(pm_key - 1)
-        player_name = raw_name if isinstance(raw_name, str) else str(raw_name or "")
-        division_id = _safe_int(kv.get(pm_key + 1), 0) or _safe_int(kv.get(pm_key + 3), 0)
+            # 锚点 2（中部）: 真人含 playerMode 字典；机器人无 playerMode，name 固定锚定在 ext_key - 3
+            pm_key: int | None = None
+            for k, v in kv.items():
+                if isinstance(v, dict) and "playerModeType" in v:
+                    pm_key = k
+                    break
 
-        # 锚点 3（头部）: crewParams = {'paramsId': ..., 'learnedSkills': ...}（当前为 9）与 dogTag 统计字典（当前为 11）
-        crew_key: int | None = None
-        dogtag_key: int | None = None
-        for k, v in kv.items():
-            if isinstance(v, dict):
-                if crew_key is None and "learnedSkills" in v:
-                    crew_key = k
-                elif dogtag_key is None and ("KILLS" in v or "VICTORIES" in v):
-                    dogtag_key = k
+            is_bot = is_bot_stream or (pm_key is None and account_db_id < 0)
+            if pm_key is not None:
+                name_key = pm_key - 1
+                raw_name = kv.get(name_key)
+                player_name = raw_name if isinstance(raw_name, str) else str(raw_name or "")
+                max_hp = _find_max_hp_backward(kv, name_key - 1)
+                division_id = _safe_int(kv.get(pm_key + 1), 0) or _safe_int(kv.get(pm_key + 3), 0)
+                avatar_id = _safe_int(kv.get(3), 0)
+            else:
+                name_key = ext_key - 3
+                raw_name = kv.get(name_key)
+                player_name = raw_name if isinstance(raw_name, str) else str(raw_name or "")
+                max_hp = _find_max_hp_backward(kv, name_key - 1)
+                division_id = 0
+                avatar_id = 0 if is_bot else _safe_int(kv.get(3), 0)
 
-        clan_key = (crew_key - 1) if crew_key is not None else 8
-        raw_clan = kv.get(clan_key)
-        clan_tag = raw_clan if isinstance(raw_clan, str) else ""
+            # 锚点 3（头部）: crewParams = {'paramsId': ..., 'learnedSkills': ...}（真人 9 / 机器人 8）与 dogTag（仅真人 11）
+            crew_key: int | None = None
+            dogtag_key: int | None = None
+            for k, v in kv.items():
+                if isinstance(v, dict):
+                    if crew_key is None and "learnedSkills" in v:
+                        crew_key = k
+                    elif dogtag_key is None and ("KILLS" in v or "VICTORIES" in v):
+                        dogtag_key = k
 
-        chat_key = (dogtag_key + 4) if dogtag_key is not None else 15
-        chat_sender_id = _safe_int(kv.get(chat_key), 0) or _safe_int(kv.get(15), 0)
+            clan_key = (crew_key - 1) if crew_key is not None else (7 if is_bot else 8)
+            raw_clan = kv.get(clan_key)
+            clan_tag = raw_clan if isinstance(raw_clan, str) else ""
 
-        equipped_params_ids = _decode_ship_config_params_ids(kv.get(ext_key))
+            if dogtag_key is not None:
+                chat_key = dogtag_key + 4
+                chat_sender_id = _safe_int(kv.get(chat_key), 0) or _safe_int(kv.get(15), 0)
+            elif is_bot:
+                bot_chat_key = (crew_key + 6) if crew_key is not None else 14
+                chat_sender_id = _safe_int(kv.get(bot_chat_key), 0) or (
+                    abs(account_db_id) if account_db_id < 0 else 0
+                )
+            else:
+                chat_sender_id = _safe_int(kv.get(15), 0)
 
-        players.append(
-            {
-                "account_db_id": _safe_int(kv.get(0), 0),
-                "avatar_id": _safe_int(kv.get(3), 0),
-                "clan_tag": clan_tag,
-                "chat_sender_id": chat_sender_id,
-                "max_hp": max_hp,
-                "player_name": player_name,
-                "division_id": division_id,
-                "vehicle_id": vehicle_id,
-                "ship_params_id": ship_params_id,
-                "team_id": team_id,
-                "equipped_params_ids": equipped_params_ids,
-            }
-        )
+            equipped_params_ids = _decode_ship_config_params_ids(kv.get(ext_key))
+
+            players.append(
+                {
+                    "account_db_id": account_db_id,
+                    "avatar_id": avatar_id,
+                    "clan_tag": clan_tag,
+                    "chat_sender_id": chat_sender_id,
+                    "max_hp": max_hp,
+                    "player_name": player_name,
+                    "division_id": division_id,
+                    "vehicle_id": vehicle_id,
+                    "ship_params_id": ship_params_id,
+                    "team_id": team_id,
+                    "equipped_params_ids": equipped_params_ids,
+                    "is_bot": is_bot,
+                }
+            )
     return players
 
 
@@ -633,8 +726,12 @@ def parse_replay(
                         sm.on_vehicle_damages_on_ship(eid, args[0], clk)
 
         else:
-            # 忽略纯客户端摄像机/FPS/心跳包，未知包静默计数告警不中断
-            if pt not in {0x01, 0x02, 0x0E, 0x0F, 0x10, 0x13, 0x16, 0x18, 0x1F, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x31, 0x32, 0x34, 0x35, 0xFFFFFFFF}:
+            # 忽略纯客户端摄像机/FPS/心跳与航母自动驾驶/航路点提示包（0x30, 0x37..0x3B），未知包静默计数告警不中断
+            if pt not in {
+                0x01, 0x02, 0x0E, 0x0F, 0x10, 0x13, 0x16, 0x18, 0x1F,
+                0x26, 0x27, 0x28, 0x29, 0x2A, 0x30, 0x31, 0x32, 0x34, 0x35,
+                0x37, 0x38, 0x39, 0x3A, 0x3B, 0xFFFFFFFF,
+            }:
                 sm.unknown_packet_counts[pt] = sm.unknown_packet_counts.get(pt, 0) + 1
 
     timeline = sm.build_timeline(

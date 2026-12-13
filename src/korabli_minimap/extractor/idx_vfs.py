@@ -43,6 +43,59 @@ def _read_cstr(buf: bytes, pos: int) -> str:
     return buf[pos:end].decode("utf-8", errors="replace")
 
 
+def _decompress_isfp_comp7(raw: bytes, expected_unpacked: int) -> bytes:
+    """解码俄服 ISFP v2 comp_type == 7 分块 Oodle (Kraken/Leviathan) 资源流。
+
+    头部布局（小端）：
+      0x00: uint64 hdr_size（不含前 8 字节，data_base = 8 + hdr_size）
+      0x08: uint32 compressor_id / 0x0C: uint32 version
+      0x10: uint64 unpacked_size / 0x18: uint64 packed_data_size
+      0x20: uint32 num_chunks    / 0x24: uint32 chunk_size
+      0x38: uint32[num_chunks] 各分块压缩字节长度表
+      data_base: 连续的分块 Oodle 压缩数据
+    """
+    if len(raw) < 60:
+        raise ValueError(f"ISFP comp_type=7 数据头过短: {len(raw)} 字节")
+
+    hdr_size, _comp_id, _ver, unpacked_sz, _packed_sz, num_chunks, chunk_size = struct.unpack_from(
+        "<QIIQQII", raw, 0
+    )
+    data_base = 8 + hdr_size
+    if num_chunks < 1 or data_base < 56 + num_chunks * 4 or data_base > len(raw):
+        raise ValueError(
+            f"无效的 ISFP comp_type=7 分块头: hdr_size={hdr_size}, num_chunks={num_chunks}, len={len(raw)}"
+        )
+
+    chunk_sizes = struct.unpack_from(f"<{num_chunks}I", raw, 56)
+    target_total = unpacked_sz or expected_unpacked
+    out = bytearray()
+    rem = target_total
+    pos = data_base
+    ooz_mod = None
+
+    for c_sz in chunk_sizes:
+        want = min(chunk_size, rem) if chunk_size else rem
+        chunk_bytes = raw[pos : pos + c_sz]
+        pos += c_sz
+        if len(chunk_bytes) != c_sz:
+            raise IOError(f"ISFP comp_type=7 分块读取截断: 预期 {c_sz}, 实际 {len(chunk_bytes)}")
+        if c_sz == want:
+            out.extend(chunk_bytes)
+        else:
+            if ooz_mod is None:
+                try:
+                    import ooz as _ooz
+                except ImportError as exc:
+                    raise NotImplementedError(
+                        "缺少 pyooz 依赖，无法解码俄服 27.1+ comp_type=7 (Oodle) 资源"
+                    ) from exc
+                ooz_mod = _ooz
+            out.extend(ooz_mod.decompress(chunk_bytes, want))
+        rem -= want
+
+    return bytes(out)
+
+
 def parse_idx_file(idx_path: Path, pkg_dir: Path) -> list[IdxFileEntry]:
     """解析单个 ISFP v2 (.idx) 文件，返回其包含的全部虚拟文件条目。"""
     data = idx_path.read_bytes()
@@ -250,9 +303,11 @@ class KorabliVFS:
             data = raw
         elif entry.comp_type == 1:
             data = zlib.decompress(raw, -15)
+        elif entry.comp_type == 7:
+            data = _decompress_isfp_comp7(raw, entry.unpacked_size)
         else:
             raise NotImplementedError(
-                f"文件 {entry.path} 使用压缩类型 {entry.comp_type}（非未压缩/Deflate），暂不支持解码"
+                f"文件 {entry.path} 使用压缩类型 {entry.comp_type}（非未压缩/Deflate/Oodle），暂不支持解码"
             )
 
         if verify_crc and entry.crc32:

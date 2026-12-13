@@ -62,35 +62,42 @@ CHAT_CHANNEL_ZH: dict[str, str] = {
 }
 
 
-# 俄服/战舰世界击沉原因中文映射（涵盖常见主炮、鱼雷、航空、起火、进水、撞击、深弹等）
+# 俄服官方 DEATH_REASON 击沉原因中文映射（严格对齐 battle.xml DEATH_REASON_NAME + 实测 26.12/27.1 回放验证）
 DEATH_REASON_ZH: dict[int, str] = {
     0: "击沉",
-    1: "击沉",
+    1: "主炮",
     2: "副炮",
     3: "鱼雷",
     4: "航弹",
     5: "航雷",
     6: "起火",
     7: "撞击",
-    8: "进水",
-    9: "主炮",
-    10: "副炮",
-    11: "火箭",
-    12: "火箭",
+    8: "触礁",
+    9: "进水",
+    10: "反伤",
+    11: "水雷",
+    12: "特殊",
     13: "深弹",
-    14: "进水",
-    15: "火箭",
-    16: "主炮",
+    14: "火箭",
+    15: "殉爆",
+    16: "战沉",
     17: "主炮",
     18: "主炮",
     19: "主炮",
-    20: "航空",
-    21: "副炮",
+    20: "腐化",
+    21: "传送门",
     22: "跳弹",
-    23: "潜艇鱼雷",
-    24: "导弹",
-    25: "空袭",
+    23: "冲击波",
+    24: "酸液",
+    25: "激光",
+    26: "击沉",
+    27: "超时",
     28: "空袭深弹",
+    29: "导弹",
+    30: "副炮",
+    31: "副炮",
+    32: "副炮",
+    33: "副炮",
 }
 
 
@@ -473,7 +480,7 @@ class BattleStateMachine:
                 self.avatar_to_vehicle[aid] = vid
             if chat_sid > 0:
                 self.chat_sender_to_vehicle[chat_sid] = vid
-            if db_id > 0:
+            if db_id != 0:
                 self.db_to_vehicle[db_id] = vid
 
         self._flush_buffered_incoming_for_pov()
@@ -1272,13 +1279,13 @@ class BattleStateMachine:
         self.planes.pop(plane_id, None)
 
     def on_ward_add(self, squadron_id: int, ward_info: Any, clock: float) -> None:
-        """记录巡逻战斗机巡逻圈（wardTypes=2 且 wardShape=0 的圆形拦截区）。"""
+        """记录圆形战机巡逻/防空圈（标准巡逻机 wardTypes&2、27.1 法系支援拦截机 &4 与巡逻中队攻击圈 &64）。"""
         if not isinstance(ward_info, dict):
             return
         ward_shape = int(ward_info.get("wardShape", -1))
         ward_types = int(ward_info.get("wardTypes", 0))
-        # wardTypes=2 & wardShape=0 为航母/舰船巡逻战斗机圆形防空圈（排除烟雾矩形/间谍侦察圈）
-        if ward_shape != 0 or (ward_types & 2) == 0:
+        # 仅保留圆形防空/巡逻区（排除烟雾矩形 wardShape!=0 及纯侦察/增益区）
+        if ward_shape != 0 or (ward_types & (2 | 4 | 64)) == 0:
             return
         pos = ward_info.get("position")
         wsize = ward_info.get("wardSize")
@@ -1297,7 +1304,7 @@ class BattleStateMachine:
             x=float(pos[0]),
             z=float(pos[2]),
             radius_bw=radius_bw,
-            expires_clock=clock + max(5.0, rem) + 2.0,
+            expires_clock=clock + max(2.0, rem) + 1.5,
         )
 
     def on_ward_remove(self, squadron_id: int) -> None:

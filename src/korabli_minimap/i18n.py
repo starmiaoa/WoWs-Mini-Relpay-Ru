@@ -148,6 +148,7 @@ def clean_english_ship_name(internal_name: str, ru_name: str = "") -> str:
 
 # 常见俄服/战舰世界战斗地图英文标准名称（其余新地图自动按标题化清洗兜底）
 ENGLISH_MAP_NAMES: dict[str, str] = {
+    "00_CO_OCEAN": "Ocean",
     "01_SOLOMONS": "Solomon Islands",
     "02_TEARS_OF_THE_DESERT": "Tears of the Desert",
     "04_ARCHIPELAGO": "Archipelago",
@@ -182,11 +183,15 @@ ENGLISH_MAP_NAMES: dict[str, str] = {
     "48_GREECE": "Greece",
     "50_GOLD_HARBOR": "Haven",
     "51_NORTHERN_WATERS": "Northern Waters",
+    "52_BRITAIN": "Britain",
     "52_CRASH_ZONE_ALPHA": "Crash Zone Alpha",
     "53_SHORESIDE": "Riposte",
     "54_FAROE": "Faroe Islands",
     "55_SEYCHELLES": "Seychelles",
     "56_KAMCHATKA": "Kamchatka",
+    "57_AOTS": "Archipelago of the Sun",
+    "61_RHODES": "Rhodes",
+    "R01_MILITARY_NAVIGATION": "Counterattack",
 }
 
 
@@ -195,8 +200,8 @@ def format_english_map_name(space_name: str) -> str:
     key = clean.upper()
     if key in ENGLISH_MAP_NAMES:
         return ENGLISH_MAP_NAMES[key]
-    # 兜底清洗如 "47_Sleeping_Giant" / "15_NE_north" -> "Sleeping Giant"
-    stripped = re.sub(r"^\d+_(?:NE_|OC_|NA_|S\d+_)?", "", clean, flags=re.IGNORECASE)
+    # 兜底清洗如 "47_Sleeping_Giant" / "15_NE_north" / "r01_military_navigation" / "s01_naval_base"
+    stripped = re.sub(r"^[a-zA-Z]?\d+_(?:NE_|OC_|NA_|CO_|AF_|AS_|EU_|SA_|S\d+_)?", "", clean, flags=re.IGNORECASE)
     return stripped.replace("_", " ").strip().title() or clean
 
 
@@ -249,32 +254,39 @@ RESULT_KEY_MAP = {
 
 DEATH_REASON_I18N: dict[int, dict[str, str]] = {
     0: {"zh_CN": "击沉", "zh_TW": "擊沉", "ru": "Потоп.", "en": "Sunk"},
-    1: {"zh_CN": "击沉", "zh_TW": "擊沉", "ru": "Потоп.", "en": "Sunk"},
+    1: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
     2: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
     3: {"zh_CN": "鱼雷", "zh_TW": "魚雷", "ru": "Торп.", "en": "Torp"},
     4: {"zh_CN": "航弹", "zh_TW": "航彈", "ru": "Бомбы", "en": "Bomb"},
     5: {"zh_CN": "航雷", "zh_TW": "航雷", "ru": "Ав.торп", "en": "ATorp"},
     6: {"zh_CN": "起火", "zh_TW": "起火", "ru": "Пожар", "en": "Fire"},
     7: {"zh_CN": "撞击", "zh_TW": "撞擊", "ru": "Таран", "en": "Ram"},
-    8: {"zh_CN": "进水", "zh_TW": "進水", "ru": "Затоп.", "en": "Flood"},
-    9: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
-    10: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
-    11: {"zh_CN": "火箭", "zh_TW": "火箭", "ru": "Ракеты", "en": "Rocket"},
-    12: {"zh_CN": "火箭", "zh_TW": "火箭", "ru": "Ракеты", "en": "Rocket"},
+    8: {"zh_CN": "触礁", "zh_TW": "觸礁", "ru": "Грунт", "en": "Terrain"},
+    9: {"zh_CN": "进水", "zh_TW": "進水", "ru": "Затоп.", "en": "Flood"},
+    10: {"zh_CN": "反伤", "zh_TW": "反傷", "ru": "Отраж.", "en": "Mirror"},
+    11: {"zh_CN": "水雷", "zh_TW": "水雷", "ru": "Мины", "en": "Mine"},
+    12: {"zh_CN": "特殊", "zh_TW": "特殊", "ru": "Особое", "en": "Special"},
     13: {"zh_CN": "深弹", "zh_TW": "深彈", "ru": "ГБ", "en": "DC"},
-    14: {"zh_CN": "进水", "zh_TW": "進水", "ru": "Затоп.", "en": "Flood"},
-    15: {"zh_CN": "火箭", "zh_TW": "火箭", "ru": "Ракеты", "en": "Rocket"},
-    16: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
+    14: {"zh_CN": "火箭", "zh_TW": "火箭", "ru": "Ракеты", "en": "Rocket"},
+    15: {"zh_CN": "殉爆", "zh_TW": "殉爆", "ru": "Детон.", "en": "Deton."},
+    16: {"zh_CN": "战沉", "zh_TW": "戰沉", "ru": "Потоп.", "en": "Sunk"},
     17: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
     18: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
     19: {"zh_CN": "主炮", "zh_TW": "主砲", "ru": "ГК", "en": "Main"},
-    20: {"zh_CN": "航空", "zh_TW": "航空", "ru": "Авиа", "en": "Air"},
-    21: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
+    20: {"zh_CN": "腐化", "zh_TW": "腐化", "ru": "Скверна", "en": "Fel"},
+    21: {"zh_CN": "传送门", "zh_TW": "傳送門", "ru": "Портал", "en": "Portal"},
     22: {"zh_CN": "跳弹", "zh_TW": "跳彈", "ru": "Топмачт", "en": "Skip"},
-    23: {"zh_CN": "潜艇鱼雷", "zh_TW": "潛艦魚雷", "ru": "ПЛ торп", "en": "SubTorp"},
-    24: {"zh_CN": "导弹", "zh_TW": "飛彈", "ru": "Ракеты", "en": "Missile"},
-    25: {"zh_CN": "空袭", "zh_TW": "空襲", "ru": "Авиауд.", "en": "Airstrike"},
+    23: {"zh_CN": "冲击波", "zh_TW": "衝擊波", "ru": "Волна", "en": "Wave"},
+    24: {"zh_CN": "酸液", "zh_TW": "酸液", "ru": "Кислота", "en": "Acid"},
+    25: {"zh_CN": "激光", "zh_TW": "雷射", "ru": "Лазер", "en": "Laser"},
+    26: {"zh_CN": "击沉", "zh_TW": "擊沉", "ru": "Потоп.", "en": "Sunk"},
+    27: {"zh_CN": "超时", "zh_TW": "超時", "ru": "Таймер", "en": "Timer"},
     28: {"zh_CN": "空袭深弹", "zh_TW": "空襲深彈", "ru": "Авиа ГБ", "en": "ASW"},
+    29: {"zh_CN": "导弹", "zh_TW": "飛彈", "ru": "Ракеты", "en": "Missile"},
+    30: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
+    31: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
+    32: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
+    33: {"zh_CN": "副炮", "zh_TW": "副砲", "ru": "ПМК", "en": "Sec."},
 }
 
 
