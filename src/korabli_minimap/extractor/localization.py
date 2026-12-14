@@ -91,6 +91,7 @@ def _scan_mkmod_dir(
     catalog: dict[str, str],
     sources: list[LocalizationSource],
     font_candidates: list[tuple[Path, str]],
+    source_kind: str = "mkmod",
 ) -> bool:
     """扫描目录内全部 .mkmod（ZIP）文件，按文件名顺序叠加 .mo 词库与字体候选。"""
     if not mkmod_dir.is_dir():
@@ -130,7 +131,7 @@ def _scan_mkmod_dir(
                     found_global_mo = True
                 sources.append(
                     LocalizationSource(
-                        kind="mkmod",
+                        kind=source_kind,
                         path=str(mod_path),
                         inner_path=inner,
                         sha256=hashlib.sha256(raw).hexdigest(),
@@ -140,8 +141,59 @@ def _scan_mkmod_dir(
     return found_global_mo
 
 
-def load_localization(client: KorabliClientInfo) -> LocalizationBundle:
-    """从俄服客户端自动加载汉化 mod（中文）与内置俄语词库。"""
+def _mo_bytes_has_cjk(raw: bytes) -> bool:
+    try:
+        parsed = _parse_mo_bytes(raw)
+    except Exception:
+        return False
+    if not parsed:
+        return False
+    sample_text = "".join(list(parsed.values())[:200])
+    return any("\u4e00" <= ch <= "\u9fff" for ch in sample_text)
+
+
+def _dir_has_zh_mkmod(mkmod_dir: Path) -> bool:
+    if not mkmod_dir.is_dir():
+        return False
+    for mod_path in sorted(mkmod_dir.glob("*.mkmod")):
+        if not zipfile.is_zipfile(mod_path):
+            continue
+        try:
+            with zipfile.ZipFile(mod_path, "r") as zf:
+                mo_entries = [
+                    n
+                    for n in zf.namelist()
+                    if n.replace("\\", "/").lower().startswith(MO_PREFIX) and n.lower().endswith(".mo")
+                ]
+                for inner in mo_entries:
+                    if _mo_bytes_has_cjk(zf.read(inner)):
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def client_has_local_zh_mod(client: KorabliClientInfo) -> bool:
+    """快速检测指定游戏目录当前 build 下是否已安装本地中文汉化 mod（不计跨客户端借用或在线缓存）。"""
+    if _dir_has_zh_mkmod(client.mods_dir):
+        return True
+    loose_mo = client.res_mods_dir / "texts" / "ru" / "LC_MESSAGES" / "global.mo"
+    if loose_mo.is_file():
+        try:
+            if _mo_bytes_has_cjk(loose_mo.read_bytes()):
+                return True
+        except OSError:
+            pass
+    if _dir_has_zh_mkmod(client.lk_mods_dir):
+        return True
+    return False
+
+
+def load_localization(
+    client: KorabliClientInfo,
+    data_dir: Path | str | None = None,
+) -> LocalizationBundle:
+    """从俄服客户端自动加载汉化 mod（中文）、在线缓存汉化包与内置俄语词库。"""
     bundle = LocalizationBundle()
 
     # 1. 内置俄语词库作为基准和双语对照
@@ -213,6 +265,76 @@ def load_localization(client: KorabliClientInfo) -> LocalizationBundle:
                             )
                 if bundle.zh_catalog:
                     break
+
+    # 4. 在线下载的 澪刻 LocalizedKorabli 汉化缓存（按客户端正式服/PT 通道精准匹配，PT 缺失时回退正式服）
+    if not bundle.zh_catalog and (data_dir is not None or bundle.ru_catalog):
+        try:
+            from ..config import DEFAULT_DATA_DIR
+            from .client_locator import _classify_channel
+            from .online_l10n import load_online_l10n_bundle
+
+            eff_data_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+            ch, _ = _classify_channel(client.game_dir, client.game_id)
+            online_bundle = load_online_l10n_bundle(
+                eff_data_dir,
+                preferred_channel=ch,
+                allow_live_fallback=True,
+            )
+            if online_bundle is not None and online_bundle.zh_catalog:
+                bundle.zh_catalog.update(online_bundle.zh_catalog)
+                bundle.sources.extend(online_bundle.sources)
+        except Exception:
+            pass
+
+    # 5. 跨客户端兜底（如 PT 测试服未安装本地 mod 且未下载在线包，自动借用本机正式服中文 mod 词库）
+    if not bundle.zh_catalog and bundle.ru_catalog:
+        try:
+            from .client_locator import discover_korabli_clients, locate_client
+
+            cur_resolved = str(client.game_dir.resolve()).lower()
+            for other in discover_korabli_clients():
+                try:
+                    if str(other.game_dir.resolve()).lower() == cur_resolved:
+                        continue
+                    other_info = locate_client(other.game_dir)
+                except Exception:
+                    continue
+                _scan_mkmod_dir(
+                    other_info.mods_dir,
+                    bundle.zh_catalog,
+                    bundle.sources,
+                    bundle.font_candidates,
+                    source_kind="sibling_mkmod",
+                )
+                if not bundle.zh_catalog:
+                    other_loose = other_info.res_mods_dir / "texts" / "ru" / "LC_MESSAGES" / "global.mo"
+                    if other_loose.is_file():
+                        raw = other_loose.read_bytes()
+                        parsed = _parse_mo_bytes(raw)
+                        sample_text = "".join(list(parsed.values())[:200])
+                        if any("\u4e00" <= ch <= "\u9fff" for ch in sample_text):
+                            bundle.zh_catalog.update(parsed)
+                            bundle.sources.append(
+                                LocalizationSource(
+                                    kind="sibling_res_mods",
+                                    path=str(other_loose),
+                                    inner_path="texts/ru/LC_MESSAGES/global.mo",
+                                    sha256=hashlib.sha256(raw).hexdigest(),
+                                    key_count=len(parsed),
+                                )
+                            )
+                if not bundle.zh_catalog:
+                    _scan_mkmod_dir(
+                        other_info.lk_mods_dir,
+                        bundle.zh_catalog,
+                        bundle.sources,
+                        bundle.font_candidates,
+                        source_kind="sibling_mkmod",
+                    )
+                if bundle.zh_catalog:
+                    break
+        except Exception:
+            pass
 
     return bundle
 

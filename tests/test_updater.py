@@ -149,3 +149,111 @@ def test_download_validate_and_portable_unicode_script(tmp_path: Path) -> None:
         with pytest.raises(UpdateCancelledError):
             download_release_asset(asset, dest_dir=tmp_path / "dl_cancel", cancel_check=lambda: True)
     assert not (tmp_path / "dl_cancel" / f"{asset.name}.part").exists()
+
+
+def test_cn_mirrors_auto_speedtest_failover_and_check_fallback(tmp_path: Path) -> None:
+    """验证国内加速镜像 URL 重写、自动并行测速优选、下载故障自动切换与无直连更新检查兜底。"""
+    from korabli_minimap.updater import (
+        DOWNLOAD_SOURCES,
+        MirrorSpeedResult,
+        build_mirrored_url,
+        get_download_source,
+        probe_download_sources,
+    )
+
+    gh_url = "https://github.com/starmiaoa/WoWs-Mini-Relpay-Ru/releases/download/v0.2.5/WoWs-Mini-Relpay-Ru-v0.2.5-Setup-win64.exe"
+    assert build_mirrored_url(gh_url, "direct") == gh_url
+    assert build_mirrored_url(gh_url, "edgeone") == f"https://edgeone.gh-proxy.org/{gh_url}"
+    assert build_mirrored_url(gh_url, "ghfast") == f"https://ghfast.top/{gh_url}"
+    # 不重复拼接前缀，且不修改非 GitHub 链接
+    assert build_mirrored_url(f"https://ghfast.top/{gh_url}", "ghfast") == f"https://ghfast.top/{gh_url}"
+    assert build_mirrored_url("https://example.com/a.exe", "edgeone") == "https://example.com/a.exe"
+
+    # 1. probe_download_sources: 拒绝 HTML 劫持页，仅认可有效 MZ 二进制响应
+    class _ProbeResp:
+        def __init__(self, data: bytes, content_type: str = "application/octet-stream") -> None:
+            self._data = data
+            self.headers = {"Content-Type": content_type}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._data[:n] if n >= 0 else self._data
+
+        def __enter__(self) -> "_ProbeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_probe_open(req, timeout=5.0):
+        u = req.full_url
+        if "edgeone.gh-proxy.org" in u:
+            return _ProbeResp(b"<html>blocked</html>", "text/html")
+        if "ghfast.top" in u:
+            return _ProbeResp(b"MZ" + b"\x00" * 1024)
+        raise urllib.error.URLError("timeout")
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_probe_open):
+        res = probe_download_sources(gh_url, sources=DOWNLOAD_SOURCES[:4])
+    ok_ids = [r.source.id for r in res if r.ok]
+    assert ok_ids == ["ghfast"]
+
+    # 2. auto 模式自动测速选 fastest，若第 1 源下载中途报错则自动故障切换到第 2 源
+    fake_exe = b"MZ" + b"\x90" * 2048
+    asset = ReleaseAsset("WoWs-Mini-Relpay-Ru-v0.2.5-Setup-win64.exe", gh_url, len(fake_exe))
+    fake_ranked = [
+        MirrorSpeedResult(get_download_source("edgeone"), True, 80, 120, 5000.0),
+        MirrorSpeedResult(get_download_source("ghfast"), True, 110, 180, 4200.0),
+    ]
+    seen_events: list[tuple[str, str]] = []
+
+    class _GoodExeResp:
+        headers = {"Content-Length": str(len(fake_exe)), "Content-Type": "application/octet-stream"}
+
+        def __init__(self) -> None:
+            self._bio = io.BytesIO(fake_exe)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_GoodExeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fail_first_then_succeed(req, timeout=30.0):
+        if "edgeone.gh-proxy.org" in req.full_url:
+            raise urllib.error.URLError("edgeone dropped")
+        return _GoodExeResp()
+
+    with (
+        mock.patch("korabli_minimap.updater.probe_download_sources", return_value=fake_ranked),
+        mock.patch("urllib.request.urlopen", side_effect=_fail_first_then_succeed),
+    ):
+        dl_path = download_release_asset(
+            asset,
+            dest_dir=tmp_path / "dl_auto",
+            mirror_id="auto",
+            status_callback=lambda evt, sid, _ms, _spd: seen_events.append((evt, sid)),
+        )
+    assert dl_path.is_file() and dl_path.read_bytes() == fake_exe
+    assert seen_events == [("probing", "auto"), ("selected", "edgeone"), ("fallback", "ghfast")]
+
+    # 3. 直连 GitHub API 失败时，check_for_updates 自动通过国内镜像 raw pyproject.toml 查出最新版本
+    raw_toml = b'[project]\nname = "wows-mini-relpay-ru"\nversion = "0.2.9"\n'
+
+    def _fake_check_open(req, timeout=12.0):
+        u = req.full_url
+        if "api.github.com" in u:
+            raise urllib.error.URLError("connection reset")
+        if "ghfast.top" in u and "pyproject.toml" in u:
+            return _ProbeResp(raw_toml, "text/plain")
+        raise urllib.error.URLError("blocked")
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_check_open):
+        upd = check_for_updates(current_version="0.2.4", compiled=True, installed=True, mirror_id="auto")
+    assert upd.has_update is True
+    assert upd.latest_version == "0.2.9"
+    assert upd.selected_asset is not None
+    assert upd.selected_asset.name == "WoWs-Mini-Relpay-Ru-v0.2.9-Setup-win64.exe"
+

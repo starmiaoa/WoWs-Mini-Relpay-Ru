@@ -192,6 +192,9 @@ def parse_replay_item(
     if map_space:
         if store is not None:
             map_display = store.get_map_name(map_space, lang=code)
+            if map_display == map_space and loc_bundle is not None and code in ("zh_CN", "zh_TW"):
+                zh_m = loc_bundle.map_name_zh(map_space, fallback=map_space)
+                map_display = to_traditional_zh(zh_m) if code == "zh_TW" else zh_m
         elif loc_bundle is not None:
             if code == "zh_CN":
                 map_display = loc_bundle.map_name_zh(map_space, fallback=map_space)

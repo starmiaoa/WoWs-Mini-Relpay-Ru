@@ -13,6 +13,7 @@ output/
 *.gif
 !docs/preview.gif
 data/versions/
+data/online_l10n/
 data/gui_settings.json
 AGENT_MAINTENANCE.md
 

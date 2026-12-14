@@ -271,6 +271,38 @@ def test_french_cv_patrol_and_interceptor_wards(tmp_path: Path) -> None:
     assert sm.fighter_wards[102].expires_clock == pytest.approx(14.5)
 
 
+def test_magenta_placeholder_consumable_icon_is_skipped(tmp_path: Path) -> None:
+    """验证渲染器严格跳过莱斯塔 #FF00D0 纯洋红占位图，自动回退至有效官方图标或矢量兜底。"""
+    from korabli_minimap.renderer.icons import GameIconFactory, is_solid_placeholder_image
+
+    cons_dir = tmp_path / "consumables"
+    cons_dir.mkdir(parents=True)
+
+    # 1. 构造莱斯塔典型 #FF00D0 纯洋红缺失占位图（PCY008_SonarSearch / PCY045_Hydrophone）
+    magenta = Image.new("RGBA", (120, 120), (255, 0, 208, 255))
+    assert is_solid_placeholder_image(magenta) is True
+    magenta.save(cons_dir / "consumable_PCY008_SonarSearch_0.png")
+    magenta.save(cons_dir / "consumable_PCY045_Hydrophone_0.png")
+
+    # 2. 构造合法非纯色 PCY016_SonarSearchPremium 贴图
+    valid_sonar = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    valid_sonar.putpixel((60, 60), (139, 255, 255, 255))
+    valid_sonar.putpixel((40, 40), (30, 180, 210, 255))
+    assert is_solid_placeholder_image(valid_sonar) is False
+    valid_sonar.save(cons_dir / "consumable_PCY016_SonarSearchPremium_0.png")
+
+    fac = GameIconFactory(icons_dir=tmp_path)
+    # 请求 PCY008_SonarSearch (洋红占位) 时，应跳过并自动落到同类型合法 PCY016_SonarSearchPremium
+    sonar_ic = fac.get_consumable_icon("PCY008_SonarSearch", "sonar", size=48)
+    assert is_solid_placeholder_image(sonar_ic) is False
+    assert sonar_ic.getpixel((24, 24))[:3] != (255, 0, 208)
+
+    # 请求 PCY045_Hydrophone (洋红占位且无同类官方替代图) 时，应跳过并渲染非洋红矢量兜底
+    hydro_ic = fac.get_consumable_icon("PCY045_Hydrophone", "hydrophone", size=48)
+    assert is_solid_placeholder_image(hydro_ic) is False
+    assert hydro_ic.getpixel((24, 24))[:3] != (255, 0, 208)
+
+
 def test_real_pt_2710_replays_if_present() -> None:
     """若本机存在已同步的 27.1.0 数据与 PT 测试服回放，校验全员解析（含机器人）、零报错及消耗品图标完整。"""
     from korabli_minimap.config import DEFAULT_DATA_DIR
@@ -304,6 +336,21 @@ def test_real_pt_2710_replays_if_present() -> None:
         assert all(s.max_hp > 0 for s in tl.ships_meta.values())
         last_f = tl.frames[-1]
         assert last_f.self_consumables
+        from korabli_minimap.renderer.icons import is_solid_placeholder_image
+
         for slot in last_f.self_consumables:
-            assert (st.icons_dir / "consumables" / f"consumable_{slot.icon_key}_0.png").is_file()
+            ic_path = st.icons_dir / "consumables" / f"consumable_{slot.icon_key}_0.png"
+            assert ic_path.is_file()
+            with Image.open(ic_path) as im:
+                assert not is_solid_placeholder_image(im), f"洋红占位图未过滤: {ic_path.name}"
+
+    # 校验 27.1.0 同步后的全部消耗品 PNG 均不含纯色洋红占位图
+    from korabli_minimap.renderer.icons import is_solid_placeholder_image
+
+    cons_dir = DEFAULT_DATA_DIR / "versions" / "27.1.0" / "icons" / "consumables"
+    pngs = list(cons_dir.glob("*.png"))
+    assert len(pngs) >= 150
+    for p in pngs:
+        with Image.open(p) as im:
+            assert not is_solid_placeholder_image(im), f"残留纯色占位消耗品贴图: {p.name}"
 

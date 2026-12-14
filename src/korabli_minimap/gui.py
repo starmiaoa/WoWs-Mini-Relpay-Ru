@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -69,6 +70,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStyle,
@@ -286,6 +288,15 @@ def _apply_win32_taskbar_icon(win: QMainWindow, icon_path: Path | None) -> list[
 
 RESOLUTION_PRESET_SPECS: list[tuple[str, int, int]] = list(ALLOWED_RESOLUTIONS)
 SPEED_PRESET_VALUES: tuple[float, ...] = (0.5, 1.0, 2.0, 3.0, 4.0)
+UPDATE_MIRROR_SPECS: tuple[tuple[str, str], ...] = (
+    ("auto", "mirror_auto"),
+    ("edgeone", "mirror_edgeone"),
+    ("hk", "mirror_hk"),
+    ("cdn", "mirror_cdn"),
+    ("ghfast", "mirror_ghfast"),
+    ("ghproxy", "mirror_ghproxy"),
+    ("direct", "mirror_direct"),
+)
 
 ROLE_PATH_KEY = Qt.ItemDataRole.UserRole + 1
 ROLE_REPLAY_ITEM = Qt.ItemDataRole.UserRole + 2
@@ -1125,46 +1136,87 @@ class BatchRenderWorker(QThread):
 
 
 class UpdateCheckWorker(QThread):
-    """后台检查 GitHub 最新 Release（按需懒加载 updater 模块，不增加待机内存）。"""
+    """后台检查 GitHub 最新 Release（按需懒加载 updater 模块，直连受阻时自动经国内镜像兜底）。"""
 
     finished_signal = Signal(bool, object, str)
 
     def __init__(
         self,
         current_version: str,
+        mirror_id: str = "auto",
         lang: str = "zh_CN",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.current_version = current_version
+        self.mirror_id = mirror_id
         self.lang = normalize_lang(lang)
 
     def run(self) -> None:
         from .updater import check_for_updates
 
         try:
-            info = check_for_updates(current_version=self.current_version, lang=self.lang)
+            info = check_for_updates(
+                current_version=self.current_version,
+                mirror_id=self.mirror_id,
+                lang=self.lang,
+            )
             self.finished_signal.emit(True, info, "")
         except Exception as exc:
             self.finished_signal.emit(False, None, localize_error_message(exc, self.lang))
 
 
+class MirrorSpeedTestWorker(QThread):
+    """后台并行测速国内加速镜像与 GitHub 官方直连源。"""
+
+    finished_signal = Signal(list)  # list[MirrorSpeedResult]
+
+    def __init__(
+        self,
+        target_url: str | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.target_url = target_url
+        self._cancelled = False
+
+    def request_cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        from .updater import probe_download_sources
+
+        try:
+            res = probe_download_sources(
+                target_url=self.target_url,
+                probe_bytes=131072,
+                timeout=5.0,
+                cancel_check=lambda: self._cancelled,
+            )
+            self.finished_signal.emit(res)
+        except Exception:
+            self.finished_signal.emit([])
+
+
 class UpdateDownloadWorker(QThread):
-    """后台流式下载最新 Release 更新包（支持实时进度与安全取消）。"""
+    """后台流式下载最新 Release 更新包（默认自动测速择优并支持实时进度、故障切换与安全取消）。"""
 
     progress_signal = Signal(object, object)
+    status_signal = Signal(str, str, int, float)  # event, source_id, latency_ms, speed_kbps
     finished_signal = Signal(bool, str, str, bool)  # ok, pkg_path, err_msg, cancelled
 
     def __init__(
         self,
         asset: Any,
         update_mode: str,
+        mirror_id: str = "auto",
         lang: str = "zh_CN",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.asset = asset
         self.update_mode = update_mode
+        self.mirror_id = mirror_id
         self.lang = normalize_lang(lang)
         self._cancelled = False
 
@@ -1177,7 +1229,9 @@ class UpdateDownloadWorker(QThread):
         try:
             pkg_path = download_release_asset(
                 self.asset,
+                mirror_id=self.mirror_id,
                 progress_callback=lambda done, total: self.progress_signal.emit(done, total),
+                status_callback=lambda evt, sid, ms, kbps: self.status_signal.emit(evt, sid, int(ms), float(kbps)),
                 cancel_check=lambda: self._cancelled,
                 lang=self.lang,
             )
@@ -1189,6 +1243,315 @@ class UpdateDownloadWorker(QThread):
             self.finished_signal.emit(False, "", localize_error_message(exc, self.lang), False)
 
 
+class OnlineL10nDownloadWorker(QThread):
+    """后台从 澪刻 LocalizedKorabli 在线下载正式服与 PT 测试服中文汉化包（复用国内镜像测速）。"""
+
+    progress_signal = Signal(str, object, object)  # channel, done_bytes, total_bytes
+    status_signal = Signal(str, str, str, int, float)  # event, channel, source_id, latency_ms, speed_kbps
+    finished_signal = Signal(bool, object, str, bool)  # ok, result_obj, err_msg, cancelled
+
+    def __init__(
+        self,
+        data_dir: Path,
+        mirror_id: str = "auto",
+        channels: tuple[str, ...] = ("live", "pt"),
+        lang: str = "zh_CN",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.data_dir = Path(data_dir)
+        self.mirror_id = mirror_id
+        self.channels = tuple(channels) or ("live", "pt")
+        self.lang = normalize_lang(lang)
+        self._cancelled = False
+
+    def request_cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        from .extractor.online_l10n import OnlineL10nCancelledError, download_online_l10n_packs
+
+        try:
+            res = download_online_l10n_packs(
+                data_dir=self.data_dir,
+                mirror_id=self.mirror_id,
+                channels=self.channels,
+                progress_callback=lambda ch, done, total: self.progress_signal.emit(ch, done, total),
+                status_callback=lambda evt, ch, sid, ms, kbps: self.status_signal.emit(
+                    evt, ch, sid, int(ms), float(kbps)
+                ),
+                cancel_check=lambda: self._cancelled,
+                lang=self.lang,
+            )
+            self.finished_signal.emit(True, res, "", False)
+        except OnlineL10nCancelledError:
+            self.finished_signal.emit(False, None, "", True)
+        except Exception as exc:
+            self.finished_signal.emit(False, None, localize_error_message(exc, self.lang), False)
+        finally:
+            gc.collect()
+
+
+class OnlineL10nDialog(QDialog):
+    """在线下载 澪刻 LocalizedKorabli 中文汉化包弹窗（按缺失通道精准下载正式服/PT，支持内联进度）。"""
+
+    def __init__(
+        self,
+        parent: MainWindow,
+        *,
+        reason: str = "no_mod_live",
+        channels: tuple[str, ...] = ("live", "pt"),
+        data_dir: Path,
+        mirror_id: str = "auto",
+        lang: str = "zh_CN",
+        show_dont_ask: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self._parent_win = parent
+        self.reason = reason
+        self.channels: tuple[str, ...] = tuple(dict.fromkeys(channels)) or ("live", "pt")
+        self.data_dir = Path(data_dir)
+        self.mirror_id = mirror_id
+        self.lang = normalize_lang(lang)
+        self._worker: OnlineL10nDownloadWorker | None = None
+        self._active_mirror_id: str = ""
+        self._done_state = False
+        self.downloaded_result: Any = None
+        self.dont_ask_again: bool = False
+
+        self.setObjectName("RootWidget")
+        self.setWindowTitle(tr(self.lang, "l10n_dlg_title"))
+        self.setModal(True)
+        self.setFixedWidth(510)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+
+        title_lbl = QLabel(tr(self.lang, "l10n_dlg_title"))
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
+        lay.addWidget(title_lbl)
+
+        desc_key_map = {
+            "no_dir": "l10n_dlg_desc_no_dir",
+            "no_mod_live": "l10n_dlg_desc_no_mod_live",
+            "no_mod_pt": "l10n_dlg_desc_no_mod_pt",
+            "pt_only": "l10n_dlg_desc_pt_only",
+            "live_only": "l10n_dlg_desc_live_only",
+            "manual": "l10n_dlg_desc_manual",
+        }
+        desc_lbl = QLabel(tr(self.lang, desc_key_map.get(reason, "l10n_dlg_desc_no_mod_live")))
+        desc_lbl.setWordWrap(True)
+        desc_lbl.setProperty("class", "FieldLabel")
+        lay.addWidget(desc_lbl)
+
+        source_url = "https://localizedkorabli.org/chs/"
+        src_lbl = QLabel(tr(self.lang, "l10n_dlg_source_html", url=source_url))
+        src_lbl.setOpenExternalLinks(True)
+        src_lbl.setWordWrap(True)
+        lay.addWidget(src_lbl)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+        lay.addWidget(self.progress_bar)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setProperty("class", "Muted")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setVisible(False)
+        lay.addWidget(self.lbl_status)
+
+        self.chk_dont_ask = SmoothCheckBox(tr(self.lang, "l10n_dlg_dont_ask"))
+        self.chk_dont_ask.dark_theme = getattr(parent, "_dark_theme", True)
+        self.chk_dont_ask.setVisible(show_dont_ask)
+        lay.addWidget(self.chk_dont_ask)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.addStretch(1)
+
+        self.btn_skip = QPushButton(tr(self.lang, "l10n_dlg_btn_skip"))
+        self.btn_skip.setFixedHeight(36)
+        self.btn_skip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skip.clicked.connect(self._on_skip_or_cancel)
+        btn_row.addWidget(self.btn_skip)
+
+        if self.channels == ("pt",):
+            dl_btn_key = "l10n_dlg_btn_download_pt"
+        elif self.channels == ("live",):
+            dl_btn_key = "l10n_dlg_btn_download_live"
+        else:
+            dl_btn_key = "l10n_dlg_btn_download"
+        self.btn_download = QPushButton(tr(self.lang, dl_btn_key))
+        self.btn_download.setObjectName("PrimaryBtn")
+        self.btn_download.setFixedHeight(36)
+        self.btn_download.setStyleSheet("padding: 0px 18px; font-size: 13px;")
+        self.btn_download.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_download.clicked.connect(self._on_start_or_finish)
+        btn_row.addWidget(self.btn_download)
+
+        lay.addLayout(btn_row)
+
+    def _mirror_name(self, source_id: str) -> str:
+        for mid, mkey in UPDATE_MIRROR_SPECS:
+            if mid == source_id:
+                return tr(self.lang, mkey)
+        return source_id
+
+    @staticmethod
+    def _fmt_mb(num_bytes: int) -> str:
+        return f"{max(0, int(num_bytes)) / (1024 * 1024):.1f} MB"
+
+    def _on_start_or_finish(self) -> None:
+        if self._done_state:
+            self.accept()
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+
+        self.chk_dont_ask.setVisible(False)
+        self.btn_download.setEnabled(False)
+        self.btn_skip.setText(tr(self.lang, "btn_cancel_update"))
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(True)
+        self.lbl_status.setStyleSheet("")
+        self.lbl_status.setText(tr(self.lang, "l10n_prog_probing"))
+        self.lbl_status.setVisible(True)
+
+        self._worker = OnlineL10nDownloadWorker(
+            data_dir=self.data_dir,
+            mirror_id=self.mirror_id,
+            channels=self.channels,
+            lang=self.lang,
+            parent=self,
+        )
+        self._worker.status_signal.connect(self._on_dl_status)
+        self._worker.progress_signal.connect(self._on_dl_progress)
+        self._worker.finished_signal.connect(self._on_dl_finished)
+        self._worker.start()
+
+    def _on_skip_or_cancel(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self.btn_skip.setEnabled(False)
+            return
+        self.dont_ask_again = self.chk_dont_ask.isChecked()
+        self.reject()
+
+    def _on_dl_status(self, event: str, channel: str, source_id: str, _ms: int, _kbps: float) -> None:
+        if event == "probing":
+            self.progress_bar.setRange(0, 0)
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_probing"))
+        elif event == "selected":
+            self._active_mirror_id = source_id
+        elif event == "fallback":
+            self._active_mirror_id = source_id
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_fallback", mirror=self._mirror_name(source_id)))
+        elif event == "downloading":
+            self._active_mirror_id = source_id
+            ch_lbl = translate_client_channel(channel, self.lang)
+            self.lbl_status.setText(
+                tr(
+                    self.lang,
+                    "l10n_prog_dl_ch_unknown",
+                    mirror=self._mirror_name(source_id),
+                    channel=ch_lbl,
+                    done="0.0 MB",
+                )
+            )
+
+    def _on_dl_progress(self, channel: str, done_obj: Any, total_obj: Any) -> None:
+        done = int(done_obj or 0)
+        total = int(total_obj or 0)
+        ch_lbl = translate_client_channel(channel, self.lang)
+        m_lbl = self._mirror_name(self._active_mirror_id or self.mirror_id)
+        total_ch = max(1, len(self.channels))
+        ch_idx = self.channels.index(channel) if channel in self.channels else 0
+        seg = 1000 // total_ch
+        base = ch_idx * seg
+        if total > 0:
+            pct = min(100, int(done * 100 / total))
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(min(1000, base + int(done * seg / total)))
+            self.lbl_status.setText(
+                tr(
+                    self.lang,
+                    "l10n_prog_dl_ch",
+                    mirror=m_lbl,
+                    channel=ch_lbl,
+                    done=self._fmt_mb(done),
+                    total=self._fmt_mb(total),
+                    pct=pct,
+                )
+            )
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.lbl_status.setText(
+                tr(
+                    self.lang,
+                    "l10n_prog_dl_ch_unknown",
+                    mirror=m_lbl,
+                    channel=ch_lbl,
+                    done=self._fmt_mb(done),
+                )
+            )
+
+    def _on_dl_finished(self, ok: bool, res: Any, err: str, cancelled: bool) -> None:
+        self._worker = None
+        self.progress_bar.setRange(0, 1000)
+
+        if cancelled:
+            self.progress_bar.setValue(0)
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_cancelled"))
+            self.btn_download.setEnabled(True)
+            self.btn_skip.setEnabled(True)
+            self.btn_skip.setText(tr(self.lang, "l10n_dlg_btn_skip"))
+            return
+
+        if not ok or res is None:
+            self.progress_bar.setValue(0)
+            self.lbl_status.setStyleSheet("color: #d94c4c; font-weight: 500;")
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_failed", err=err or tr(self.lang, "err_unknown")))
+            self.btn_download.setEnabled(True)
+            self.btn_skip.setEnabled(True)
+            self.btn_skip.setText(tr(self.lang, "l10n_dlg_btn_skip"))
+            return
+
+        self.downloaded_result = res
+        self.progress_bar.setValue(1000)
+        self.lbl_status.setStyleSheet("color: #16a580; font-weight: 500;")
+        if len(self.channels) == 1:
+            only_ch = self.channels[0]
+            self.lbl_status.setText(
+                tr(self.lang, "l10n_prog_done_single", channel=translate_client_channel(only_ch, self.lang))
+            )
+        elif getattr(res, "live_ok", False) and getattr(res, "pt_ok", False):
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_done_both"))
+        else:
+            parts: list[str] = []
+            if getattr(res, "live_ok", False):
+                parts.append(translate_client_channel("live", self.lang))
+            if getattr(res, "pt_ok", False):
+                parts.append(translate_client_channel("pt", self.lang))
+            self.lbl_status.setText(tr(self.lang, "l10n_prog_done_partial", detail=", ".join(parts)))
+
+        self._done_state = True
+        self.btn_skip.setVisible(False)
+        self.btn_download.setText(tr(self.lang, "l10n_dlg_btn_close"))
+        self.btn_download.setEnabled(True)
+
+    def closeEvent(self, event: QEvent) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(3000)
+        if not self._done_state:
+            self.dont_ask_again = self.chk_dont_ask.isChecked()
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     """四标签页多语言主窗口（支持跟随系统主题与四语实时切换）。"""
 
@@ -1198,10 +1561,12 @@ class MainWindow(QMainWindow):
         enable_auto_sync: bool = True,
         lang_override: str | None = None,
         theme_override: str | None = None,
+        enable_l10n_prompt: bool = True,
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir)
         self.enable_auto_sync = enable_auto_sync
+        self.enable_l10n_prompt = enable_l10n_prompt
         self.settings_path = self.data_dir / "gui_settings.json"
         self.settings = self._load_settings()
 
@@ -1217,7 +1582,13 @@ class MainWindow(QMainWindow):
         self._render_worker: BatchRenderWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
         self._update_dl_worker: UpdateDownloadWorker | None = None
+        self._mirror_test_worker: MirrorSpeedTestWorker | None = None
         self._latest_update_info: Any = None
+        self._last_speedtest_results: list[Any] = []
+        self._active_dl_mirror_id: str = ""
+        saved_mirror = str(self.settings.get("update_mirror") or "auto").strip().lower()
+        valid_mirrors = {mid for mid, _ in UPDATE_MIRROR_SPECS}
+        self.update_mirror: str = saved_mirror if saved_mirror in valid_mirrors else "auto"
         self._updating_speed = False
         self._fps_buttons: dict[int, QPushButton] = {}
         self._speed_buttons: dict[float, QPushButton] = {}
@@ -1231,6 +1602,12 @@ class MainWindow(QMainWindow):
         self._icon_path: Path | None = _resolve_app_icon_path()
         self._win32_hicons: list[int] = []
         self._taskbar_icon_applied = False
+        self._suppress_l10n_prompt: bool = bool(self.settings.get("suppress_l10n_prompt", False))
+        self._initializing_ui: bool = True
+        self._startup_l10n_checked: bool = False
+        self._prompted_l10n_keys: set[str] = set()
+        self._l10n_dialog_open: bool = False
+        self._pending_apply_online_l10n: bool = False
 
         # 语言与主题模式（默认：跟随系统主题 + 跟随系统语言，非目标语言回退英语）
         saved_lang_mode = str(lang_override or self.settings.get("language_mode") or "system")
@@ -1258,6 +1635,7 @@ class MainWindow(QMainWindow):
         self._retranslate_ui()
         self._reload_store_cache()
         self._refresh_clients(select_path=self.settings.get("last_game_dir"))
+        self._initializing_ui = False
 
         # 实时监听操作系统深浅色切换（当选择「跟随系统」时立即响应）
         try:
@@ -1290,6 +1668,8 @@ class MainWindow(QMainWindow):
             payload = {
                 "language_mode": self.language_mode,
                 "theme_mode": self.theme_mode,
+                "update_mirror": self.update_mirror,
+                "suppress_l10n_prompt": self._suppress_l10n_prompt,
                 "last_game_dir": str(cur) if cur else "",
                 "custom_game_dirs": self.custom_game_dirs[-8:],
                 "output_root": self.output_dir_edit.text().strip() or str(DEFAULT_OUTPUT_DIR),
@@ -1324,6 +1704,10 @@ class MainWindow(QMainWindow):
         if not self._taskbar_icon_applied:
             self._taskbar_icon_applied = True
             self._win32_hicons = _apply_win32_taskbar_icon(self, self._icon_path)
+        if not self._startup_l10n_checked:
+            self._startup_l10n_checked = True
+            if self.enable_l10n_prompt:
+                QTimer.singleShot(350, self._check_online_l10n_on_startup)
 
     def closeEvent(self, event: QEvent) -> None:
         self._save_settings()
@@ -1337,6 +1721,9 @@ class MainWindow(QMainWindow):
             self._update_dl_worker.wait(3000)
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             self._update_check_worker.wait(2000)
+        if self._mirror_test_worker is not None and self._mirror_test_worker.isRunning():
+            self._mirror_test_worker.request_cancel()
+            self._mirror_test_worker.wait(2000)
         if self._win32_hicons and sys.platform == "win32":
             try:
                 user32 = ctypes.WinDLL("user32")
@@ -1471,7 +1858,7 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.lbl_game_dir)
 
         self.client_combo = QComboBox()
-        self.client_combo.currentIndexChanged.connect(self._on_client_changed)
+        self.client_combo.currentIndexChanged.connect(lambda _idx: self._on_client_changed(user_switched=True))
         top_row.addWidget(self.client_combo, 1)
 
         self.btn_browse_game = QPushButton()
@@ -1885,19 +2272,27 @@ class MainWindow(QMainWindow):
         self.lbl_settings_client_info.setWordWrap(True)
         c_lay.addWidget(self.lbl_settings_client_info)
 
-        c_btns = QHBoxLayout()
-        c_btns.setSpacing(10)
+        c_btns1 = QHBoxLayout()
+        c_btns1.setSpacing(10)
         self.btn_rescan_clients = QPushButton()
         self.btn_rescan_clients.clicked.connect(self._on_manual_refresh)
+        self.btn_download_online_l10n = QPushButton()
+        self.btn_download_online_l10n.clicked.connect(self._on_manual_download_online_l10n)
+        c_btns1.addWidget(self.btn_rescan_clients)
+        c_btns1.addWidget(self.btn_download_online_l10n)
+        c_btns1.addStretch(1)
+        c_lay.addLayout(c_btns1)
+
+        c_btns2 = QHBoxLayout()
+        c_btns2.setSpacing(10)
         self.btn_sync_i18n = QPushButton()
         self.btn_sync_i18n.clicked.connect(lambda: self._start_background_sync(i18n_only=True))
         self.btn_sync_full = QPushButton()
         self.btn_sync_full.clicked.connect(lambda: self._start_background_sync(i18n_only=False))
-        c_btns.addWidget(self.btn_rescan_clients)
-        c_btns.addWidget(self.btn_sync_i18n)
-        c_btns.addWidget(self.btn_sync_full)
-        c_btns.addStretch(1)
-        c_lay.addLayout(c_btns)
+        c_btns2.addWidget(self.btn_sync_i18n)
+        c_btns2.addWidget(self.btn_sync_full)
+        c_btns2.addStretch(1)
+        c_lay.addLayout(c_btns2)
         lay.addWidget(card_cli)
 
         # 3. 文件与缓存
@@ -1993,6 +2388,26 @@ class MainWindow(QMainWindow):
         btn_row.addStretch(1)
         lay.addLayout(btn_row)
 
+        # 国内下载源选择与一键并行测速行（默认自动测速优选最快源）
+        mirror_row_wrap = QWidget()
+        mirror_row_wrap.setFixedWidth(560)
+        mirror_row = QHBoxLayout(mirror_row_wrap)
+        mirror_row.setContentsMargins(0, 2, 0, 0)
+        mirror_row.setSpacing(8)
+        self.lbl_update_mirror = QLabel()
+        self.lbl_update_mirror.setProperty("class", "FieldLabel")
+        self.update_mirror_combo = QComboBox()
+        for mid, mkey in UPDATE_MIRROR_SPECS:
+            self.update_mirror_combo.addItem(mkey, userData=mid)
+        self.update_mirror_combo.currentIndexChanged.connect(self._on_update_mirror_changed)
+        self.btn_speedtest_mirrors = QPushButton()
+        self.btn_speedtest_mirrors.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_speedtest_mirrors.clicked.connect(self._on_speedtest_mirrors)
+        mirror_row.addWidget(self.lbl_update_mirror)
+        mirror_row.addWidget(self.update_mirror_combo, 1)
+        mirror_row.addWidget(self.btn_speedtest_mirrors)
+        lay.addWidget(mirror_row_wrap, 0, Qt.AlignmentFlag.AlignHCenter)
+
         url_lbl = QLabel(f'<a href="{REPO_URL}" style="color:#16a580; text-decoration:none;">{REPO_URL}</a>')
         url_lbl.setOpenExternalLinks(True)
         url_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2027,6 +2442,7 @@ class MainWindow(QMainWindow):
         self.lbl_update_prog = QLabel("")
         self.lbl_update_prog.setProperty("class", "Muted")
         self.lbl_update_prog.setWordWrap(True)
+        self.lbl_update_prog.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.lbl_update_prog.setVisible(False)
         u_lay.addWidget(self.lbl_update_prog)
 
@@ -2186,6 +2602,7 @@ class MainWindow(QMainWindow):
                 btn.setText(f"{mult:g}×")
         self.lbl_set_client.setText(self._t("set_client_title"))
         self.btn_rescan_clients.setText(self._t("btn_rescan_clients"))
+        self.btn_download_online_l10n.setText(self._t("btn_download_online_l10n"))
         self.btn_sync_i18n.setText(self._t("btn_sync_i18n"))
         self.btn_sync_full.setText(self._t("btn_sync_full"))
         self.lbl_set_files.setText(self._t("set_files_title"))
@@ -2203,6 +2620,12 @@ class MainWindow(QMainWindow):
         self.btn_pull_update.setText(self._t("btn_pull_update"))
         self.btn_cancel_update.setText(self._t("btn_cancel_update"))
         self.btn_open_release.setText(self._t("btn_open_release"))
+        self.lbl_update_mirror.setText(self._t("label_update_mirror"))
+        self.btn_speedtest_mirrors.setText(self._t("btn_speedtest_mirrors"))
+        self.update_mirror_combo.blockSignals(True)
+        for i, (_mid, mkey) in enumerate(UPDATE_MIRROR_SPECS):
+            self.update_mirror_combo.setItemText(i, self._t(mkey))
+        self.update_mirror_combo.blockSignals(False)
         self.btn_visit_gh.setText(self._t("btn_visit_github"))
         self.btn_open_app.setText(self._t("btn_open_app_dir"))
         self.lbl_about_credit.setText(self._t("about_credit"))
@@ -2215,7 +2638,9 @@ class MainWindow(QMainWindow):
             key, kwargs = self._prog_sub_state
             self.lbl_prog_sub.setText(self._t(key, **kwargs))
         self._refresh_update_status_text()
-        if self._update_prog_state is not None:
+        if self._last_speedtest_results:
+            self._render_speedtest_results()
+        elif self._update_prog_state is not None:
             key, kwargs = self._update_prog_state
             self.lbl_update_prog.setText(self._t(key, **kwargs))
         self._update_counters()
@@ -2232,6 +2657,12 @@ class MainWindow(QMainWindow):
         if self.settings.get("output_root"):
             self.output_dir_edit.setText(str(self.settings["output_root"]))
         self.chk_auto_open.setChecked(bool(self.settings.get("auto_open_folder", True)))
+        self.update_mirror_combo.blockSignals(True)
+        for i in range(self.update_mirror_combo.count()):
+            if str(self.update_mirror_combo.itemData(i) or "") == self.update_mirror:
+                self.update_mirror_combo.setCurrentIndex(i)
+                break
+        self.update_mirror_combo.blockSignals(False)
 
         w = int(self.settings.get("width") or 1920)
         h = int(self.settings.get("height") or 1080)
@@ -2287,12 +2718,109 @@ class MainWindow(QMainWindow):
     def _format_bytes_mb(num_bytes: int) -> str:
         return f"{max(0, int(num_bytes)) / (1024 * 1024):.1f} MB"
 
-    def _on_check_updates(self) -> None:
-        if (self._update_check_worker is not None and self._update_check_worker.isRunning()) or (
+    def _mirror_label(self, source_id: str) -> str:
+        for mid, mkey in UPDATE_MIRROR_SPECS:
+            if mid == source_id:
+                return self._t(mkey)
+        return source_id
+
+    def _on_update_mirror_changed(self, idx: int) -> None:
+        mid = str(self.update_mirror_combo.itemData(idx) or "auto")
+        self.update_mirror = mid
+        self._save_settings()
+
+    def _on_speedtest_mirrors(self) -> None:
+        if (self._mirror_test_worker is not None and self._mirror_test_worker.isRunning()) or (
             self._update_dl_worker is not None and self._update_dl_worker.isRunning()
         ):
             return
+        self._last_speedtest_results = []
+        self.update_card.setVisible(True)
+        self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self._set_update_status_state("upd_speedtesting")
+        self._update_prog_state = None
+        self.lbl_update_prog.setText("")
+        self.lbl_update_prog.setVisible(False)
+        self.btn_speedtest_mirrors.setEnabled(False)
+        self.btn_check_update.setEnabled(False)
+
+        target_url: str | None = None
+        info = self._latest_update_info
+        if info is not None and getattr(info, "selected_asset", None) is not None:
+            target_url = str(info.selected_asset.download_url or "") or None
+
+        self._mirror_test_worker = MirrorSpeedTestWorker(target_url=target_url, parent=self)
+        self._mirror_test_worker.finished_signal.connect(self._on_speedtest_mirrors_done)
+        self._mirror_test_worker.start()
+
+    def _render_speedtest_results(self) -> None:
+        results = self._last_speedtest_results
+        if not results:
+            return
+        ok_list = [r for r in results if getattr(r, "ok", False)]
+        if not ok_list:
+            self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
+            self._set_update_status_state("upd_speedtest_failed")
+            return
+
+        best = ok_list[0]
+        best_name = self._mirror_label(best.source.id)
+        self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #16a580;")
+        if best.speed_kbps >= 10.0 and self._latest_update_info is not None and getattr(self._latest_update_info, "selected_asset", None) is not None:
+            spd_txt = (
+                f"{best.speed_kbps / 1024.0:.2f} MB/s"
+                if best.speed_kbps >= 1024.0
+                else f"{best.speed_kbps:.0f} KB/s"
+            )
+            self._set_update_status_state(
+                "upd_speedtest_done_speed",
+                name=best_name,
+                ms=best.total_ms,
+                speed=spd_txt,
+            )
+        else:
+            self._set_update_status_state("upd_speedtest_done", name=best_name, ms=best.total_ms)
+
+        lines: list[str] = []
+        row: list[str] = []
+        for r in results:
+            lbl = self._mirror_label(r.source.id)
+            cell = f"{lbl}: {r.total_ms} ms" if r.ok else f"{lbl}: ✕"
+            row.append(cell)
+            if len(row) == 2:
+                lines.append("   |   ".join(row))
+                row = []
+        if row:
+            lines.append("   |   ".join(row))
+        self._update_prog_state = None
+        self.lbl_update_prog.setText("\n".join(lines))
+        self.lbl_update_prog.setVisible(True)
+        self.update_card.adjustSize()
+
+    def _on_speedtest_mirrors_done(self, results: list[Any]) -> None:
+        self._mirror_test_worker = None
+        self.btn_speedtest_mirrors.setEnabled(True)
+        self.btn_check_update.setEnabled(True)
+        self._last_speedtest_results = list(results or [])
+
+        ok_list = [r for r in self._last_speedtest_results if getattr(r, "ok", False)]
+        if not ok_list:
+            self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
+            self._set_update_status_state("upd_speedtest_failed")
+            self._append_log("[Update] Mirror speedtest: all sources timed out.")
+            return
+
+        self._render_speedtest_results()
+        best = ok_list[0]
+        self._append_log(f"[Update] Mirror speedtest best={best.source.id} ({best.total_ms}ms)")
+
+    def _on_check_updates(self) -> None:
+        if (self._update_check_worker is not None and self._update_check_worker.isRunning()) or (
+            self._update_dl_worker is not None and self._update_dl_worker.isRunning()
+        ) or (self._mirror_test_worker is not None and self._mirror_test_worker.isRunning()):
+            return
         self._latest_update_info = None
+        self._last_speedtest_results = []
         self.update_card.setVisible(True)
         self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold;")
         self._set_update_status_state("upd_checking")
@@ -2305,14 +2833,21 @@ class MainWindow(QMainWindow):
         self.btn_cancel_update.setVisible(False)
         self.btn_open_release.setVisible(False)
         self.btn_check_update.setEnabled(False)
+        self.btn_speedtest_mirrors.setEnabled(False)
 
-        self._update_check_worker = UpdateCheckWorker(APP_VERSION, lang=self.lang, parent=self)
+        self._update_check_worker = UpdateCheckWorker(
+            APP_VERSION,
+            mirror_id=self.update_mirror,
+            lang=self.lang,
+            parent=self,
+        )
         self._update_check_worker.finished_signal.connect(self._on_update_check_done)
         self._update_check_worker.start()
 
     def _on_update_check_done(self, ok: bool, info: Any, err: str) -> None:
         self._update_check_worker = None
         self.btn_check_update.setEnabled(True)
+        self.btn_speedtest_mirrors.setEnabled(True)
         if not ok or info is None:
             self.lbl_update_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #d94c4c;")
             self._update_err_fallback = "err_unknown"
@@ -2357,41 +2892,87 @@ class MainWindow(QMainWindow):
         if self._update_dl_worker is not None and self._update_dl_worker.isRunning():
             return
 
+        self._active_dl_mirror_id = ""
         self.btn_check_update.setEnabled(False)
+        self.btn_speedtest_mirrors.setEnabled(False)
+        self.update_mirror_combo.setEnabled(False)
         self.btn_pull_update.setEnabled(False)
         self.btn_cancel_update.setVisible(True)
         self.btn_cancel_update.setEnabled(True)
-        self.update_progress.setValue(0)
+        self.update_progress.setRange(0, 0)
         self.update_progress.setVisible(True)
-        self._set_update_prog_state("upd_downloading_unknown", done="0.0 MB")
+        if self.update_mirror == "auto":
+            self._set_update_prog_state("upd_probing_mirror")
+        else:
+            self._active_dl_mirror_id = self.update_mirror
+            self._set_update_prog_state(
+                "upd_downloading_mirror_unknown",
+                mirror=self._mirror_label(self.update_mirror),
+                done="0.0 MB",
+            )
         self.lbl_update_prog.setVisible(True)
 
         self._update_dl_worker = UpdateDownloadWorker(
             info.selected_asset,
             info.update_mode,
+            mirror_id=self.update_mirror,
             lang=self.lang,
             parent=self,
         )
+        self._update_dl_worker.status_signal.connect(self._on_update_mirror_status)
         self._update_dl_worker.progress_signal.connect(self._on_update_download_progress)
         self._update_dl_worker.finished_signal.connect(self._on_update_download_done)
         self._update_dl_worker.start()
 
+    def _on_update_mirror_status(self, event: str, source_id: str, latency_ms: int, speed_kbps: float) -> None:
+        if event == "probing":
+            self.update_progress.setRange(0, 0)
+            self._set_update_prog_state("upd_probing_mirror")
+            self._append_log("[Update] Auto-probing download mirrors...")
+        elif event == "selected":
+            self._active_dl_mirror_id = source_id
+            m_lbl = self._mirror_label(source_id)
+            self._set_update_prog_state("upd_downloading_mirror_unknown", mirror=m_lbl, done="0.0 MB")
+            self._append_log(f"[Update] Selected download source: {source_id} ({latency_ms}ms, {speed_kbps:.1f} KB/s)")
+        elif event == "fallback":
+            self._active_dl_mirror_id = source_id
+            m_lbl = self._mirror_label(source_id)
+            self._set_update_prog_state("upd_mirror_fallback", mirror=m_lbl)
+            self._append_log(f"[Update] Mirror failed, switching to fallback source: {source_id}")
+
     def _on_update_download_progress(self, done_obj: Any, total_obj: Any) -> None:
         done = int(done_obj or 0)
         total = int(total_obj or 0)
+        m_lbl = self._mirror_label(self._active_dl_mirror_id) if self._active_dl_mirror_id else ""
         if total > 0:
             pct = min(100, int(done * 100 / total))
             self.update_progress.setRange(0, 1000)
             self.update_progress.setValue(min(1000, int(done * 1000 / total)))
-            self._set_update_prog_state(
-                "upd_downloading",
-                done=self._format_bytes_mb(done),
-                total=self._format_bytes_mb(total),
-                pct=pct,
-            )
+            if m_lbl:
+                self._set_update_prog_state(
+                    "upd_downloading_mirror",
+                    mirror=m_lbl,
+                    done=self._format_bytes_mb(done),
+                    total=self._format_bytes_mb(total),
+                    pct=pct,
+                )
+            else:
+                self._set_update_prog_state(
+                    "upd_downloading",
+                    done=self._format_bytes_mb(done),
+                    total=self._format_bytes_mb(total),
+                    pct=pct,
+                )
         else:
             self.update_progress.setRange(0, 0)
-            self._set_update_prog_state("upd_downloading_unknown", done=self._format_bytes_mb(done))
+            if m_lbl:
+                self._set_update_prog_state(
+                    "upd_downloading_mirror_unknown",
+                    mirror=m_lbl,
+                    done=self._format_bytes_mb(done),
+                )
+            else:
+                self._set_update_prog_state("upd_downloading_unknown", done=self._format_bytes_mb(done))
 
     def _on_cancel_update(self) -> None:
         if self._update_dl_worker is not None and self._update_dl_worker.isRunning():
@@ -2401,6 +2982,8 @@ class MainWindow(QMainWindow):
     def _on_update_download_done(self, ok: bool, pkg_path_str: str, err: str, cancelled: bool) -> None:
         self._update_dl_worker = None
         self.btn_check_update.setEnabled(True)
+        self.btn_speedtest_mirrors.setEnabled(True)
+        self.update_mirror_combo.setEnabled(True)
         self.btn_cancel_update.setVisible(False)
         self.update_progress.setRange(0, 1000)
 
@@ -2542,9 +3125,25 @@ class MainWindow(QMainWindow):
 
         try:
             info = locate_client(game_dir)
-            return load_localization(info)
+            return load_localization(info, data_dir=self.data_dir)
         except Exception:
             return None
+
+    def _format_online_l10n_status(self) -> str:
+        from .extractor.online_l10n import get_online_l10n_summary
+
+        try:
+            summary = get_online_l10n_summary(self.data_dir)
+        except Exception:
+            return self._t("l10n_cache_none")
+        parts: list[str] = []
+        for ch in ("live", "pt"):
+            st = summary.get(ch)
+            if st is not None and st.exists:
+                ch_lbl = translate_client_channel(ch, self.lang)
+                ver_sfx = f" v{st.short_version}" if st.short_version else ""
+                parts.append(f"{ch_lbl}{ver_sfx}")
+        return " + ".join(parts) if parts else self._t("l10n_cache_none")
 
     def _update_settings_client_summary(self) -> None:
         live_cnt = sum(1 for c in self.discovered_clients if c.channel == "live")
@@ -2552,15 +3151,15 @@ class MainWindow(QMainWindow):
         vers = list_synced_versions(self.data_dir)
         ver_txt = ", ".join(f"v{v}" for v in vers) if vers else self._t("not_synced")
         cur = self._current_game_dir()
-        self.lbl_settings_client_info.setText(
-            self._t(
-                "set_client_summary",
-                live=live_cnt,
-                pt=pt_cnt,
-                cur=cur if cur else self._t("not_selected"),
-                vers=ver_txt,
-            )
+        base_txt = self._t(
+            "set_client_summary",
+            live=live_cnt,
+            pt=pt_cnt,
+            cur=cur if cur else self._t("not_selected"),
+            vers=ver_txt,
         )
+        l10n_line = self._t("l10n_cache_line", status=self._format_online_l10n_status())
+        self.lbl_settings_client_info.setText(f"{base_txt}\n{l10n_line}")
         self.lbl_about_meta.setText(self._t("about_meta", app_ver=APP_VERSION, vers=ver_txt))
 
     def _populate_client_combo(self, select_path: str | None = None) -> None:
@@ -2592,19 +3191,157 @@ class MainWindow(QMainWindow):
         self.client_combo.setCurrentIndex(target_idx)
         self.client_combo.blockSignals(False)
 
-    def _refresh_clients(self, select_path: str | None = None) -> None:
+    def _refresh_clients(self, select_path: str | None = None, user_switched: bool = False) -> None:
         self.discovered_clients = discover_korabli_clients(extra_paths=self.custom_game_dirs)
         self._populate_client_combo(select_path=select_path)
         live_cnt = sum(1 for c in self.discovered_clients if c.channel == "live")
         pt_cnt = sum(1 for c in self.discovered_clients if c.channel == "pt")
         self._append_log(f"[Scan] Found {live_cnt} live, {pt_cnt} PT client(s).")
-        self._on_client_changed()
+        self._on_client_changed(user_switched=user_switched)
 
     def _current_game_dir(self) -> Path | None:
         s = str(self.client_combo.currentData() or "").strip()
         return Path(s) if s else None
 
-    def _on_client_changed(self) -> None:
+    def _has_channel_zh_available(self, channel: str) -> bool:
+        """检查本机是否已具备指定通道（live / pt）的中文汉化（在线缓存或任一已探测同通道客户端本地 mod）。"""
+        from .extractor.localization import client_has_local_zh_mod
+        from .extractor.online_l10n import has_online_l10n
+
+        if has_online_l10n(self.data_dir, channel):
+            return True
+        for cli in self.discovered_clients:
+            if cli.channel != channel:
+                continue
+            try:
+                cinfo = locate_client(cli.game_dir)
+                if client_has_local_zh_mod(cinfo):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _evaluate_online_l10n_prompt_reason(
+        self,
+        gdir: Path | None,
+        *,
+        is_startup: bool,
+    ) -> tuple[str, str, tuple[str, ...]] | None:
+        """判断是否需要弹出 澪刻 LocalizedKorabli 在线汉化包下载弹窗，并返回 `(reason, prompt_key, channels)`。"""
+        if self.lang not in ("zh_CN", "zh_TW"):
+            return None
+        from .extractor.client_locator import _classify_channel
+        from .extractor.localization import client_has_local_zh_mod
+        from .extractor.online_l10n import has_online_l10n
+
+        if gdir is None or not gdir.is_dir():
+            if is_startup and not has_online_l10n(self.data_dir, "live"):
+                return ("no_dir", "__no_dir__", ("live", "pt"))
+            return None
+
+        try:
+            cinfo = locate_client(gdir)
+        except Exception:
+            if is_startup and not has_online_l10n(self.data_dir, "live"):
+                return ("no_dir", "__no_dir__", ("live", "pt"))
+            return None
+
+        ch, _ = _classify_channel(cinfo.game_dir, cinfo.game_id)
+        if client_has_local_zh_mod(cinfo):
+            return None
+        if has_online_l10n(self.data_dir, ch):
+            return None
+
+        key = f"{ch}:{str(cinfo.game_dir.resolve()).lower()}"
+        if ch == "pt":
+            # 若本机正式服已装本地汉化 mod 或已有正式服在线缓存，切到 PT 时仅需下载 PT 汉化包
+            if self._has_channel_zh_available("live"):
+                return ("pt_only", key, ("pt",))
+            return ("no_mod_pt", key, ("live", "pt"))
+
+        # 当前为正式服且未装汉化：若 PT 已有本地/在线汉化则仅下正式服，否则同时下载正式服与 PT
+        if self._has_channel_zh_available("pt"):
+            return ("live_only", key, ("live",))
+        return ("no_mod_live", key, ("live", "pt"))
+
+    def _check_online_l10n_on_startup(self) -> None:
+        if not self.enable_l10n_prompt or self._suppress_l10n_prompt or self._l10n_dialog_open:
+            return
+        decision = self._evaluate_online_l10n_prompt_reason(self._current_game_dir(), is_startup=True)
+        if decision is None:
+            return
+        reason, key, channels = decision
+        self._prompt_online_l10n(reason=reason, prompt_key=key, channels=channels, show_dont_ask=True)
+
+    def _prompt_online_l10n(
+        self,
+        *,
+        reason: str,
+        prompt_key: str = "",
+        channels: tuple[str, ...] = ("live", "pt"),
+        show_dont_ask: bool = True,
+    ) -> bool:
+        if self._l10n_dialog_open:
+            return False
+        if prompt_key and prompt_key in self._prompted_l10n_keys:
+            return False
+        if prompt_key:
+            self._prompted_l10n_keys.add(prompt_key)
+
+        self._l10n_dialog_open = True
+        try:
+            dlg = OnlineL10nDialog(
+                self,
+                reason=reason,
+                channels=channels,
+                data_dir=self.data_dir,
+                mirror_id=self.update_mirror,
+                lang=self.lang,
+                show_dont_ask=show_dont_ask,
+            )
+            dlg.exec()
+            if show_dont_ask and dlg.dont_ask_again:
+                self._suppress_l10n_prompt = True
+                self._save_settings()
+            if dlg.downloaded_result is not None:
+                res = dlg.downloaded_result
+                self._append_log(
+                    f"[L10n] Downloaded LocalizedKorabli packs (live={res.live_ok}, pt={res.pt_ok}, mirror={res.mirror_used})."
+                )
+                self._apply_online_l10n_after_download()
+                return True
+            return False
+        finally:
+            self._l10n_dialog_open = False
+
+    def _on_manual_download_online_l10n(self) -> None:
+        if self._render_worker is not None and self._render_worker.isRunning():
+            return
+        self._prompt_online_l10n(reason="manual", prompt_key="", channels=("live", "pt"), show_dont_ask=False)
+
+    def _apply_online_l10n_after_download(self) -> None:
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            self._pending_apply_online_l10n = True
+            self._update_settings_client_summary()
+            return
+        self._pending_apply_online_l10n = False
+        try:
+            from .extractor.online_l10n import apply_online_l10n_to_synced_versions
+
+            updated = apply_online_l10n_to_synced_versions(self.data_dir)
+            if updated:
+                self._append_log(f"[L10n] Applied online localization to cached versions: {', '.join(updated)}")
+        except Exception as exc:
+            self._append_log(f"[L10n] Failed to apply online localization: {exc}")
+
+        cur_ver = self._store_cache.version if self._store_cache is not None else None
+        self._store_cache = None
+        self._reload_store_cache(preferred_version=cur_ver)
+        self._update_settings_client_summary()
+        self._scan_replays()
+        _trim_process_memory()
+
+    def _on_client_changed(self, user_switched: bool = False) -> None:
         gdir = self._current_game_dir()
         if gdir is None or not gdir.is_dir():
             self.game_replays = []
@@ -2642,6 +3379,24 @@ class MainWindow(QMainWindow):
         self._update_settings_client_summary()
         self._scan_replays()
 
+        # 仅在用户主动切换游戏目录（如切到未装 PT 汉化的 PT 目录）时检查并按需弹窗
+        if (
+            user_switched
+            and not self._initializing_ui
+            and self.enable_l10n_prompt
+            and not self._suppress_l10n_prompt
+            and not self._l10n_dialog_open
+        ):
+            decision = self._evaluate_online_l10n_prompt_reason(gdir, is_startup=False)
+            if decision is not None:
+                reason, key, channels = decision
+                QTimer.singleShot(
+                    0,
+                    lambda r=reason, k=key, chs=channels: self._prompt_online_l10n(
+                        reason=r, prompt_key=k, channels=chs, show_dont_ask=True
+                    ),
+                )
+
     def _start_background_sync(self, i18n_only: bool = False) -> None:
         gdir = self._current_game_dir()
         if gdir is None or not gdir.is_dir():
@@ -2655,6 +3410,7 @@ class MainWindow(QMainWindow):
         self._refresh_sync_pill_text()
         self.btn_sync_i18n.setEnabled(False)
         self.btn_sync_full.setEnabled(False)
+        self.btn_render.setEnabled(False)
         self._sync_worker = AutoSyncWorker(
             gdir,
             self.data_dir,
@@ -2667,9 +3423,18 @@ class MainWindow(QMainWindow):
         self._sync_worker.start()
 
     def _on_sync_finished(self, ok: bool, version: str, detail: str) -> None:
+        self._sync_worker = None
         self.btn_sync_i18n.setEnabled(True)
         self.btn_sync_full.setEnabled(True)
         if ok:
+            if self._pending_apply_online_l10n:
+                self._pending_apply_online_l10n = False
+                try:
+                    from .extractor.online_l10n import apply_online_l10n_to_synced_versions
+
+                    apply_online_l10n_to_synced_versions(self.data_dir)
+                except Exception:
+                    pass
             self._store_cache = None
             self._reload_store_cache(preferred_version=version)
             self._sync_status_state = ("ready", version)
@@ -2679,10 +3444,12 @@ class MainWindow(QMainWindow):
         else:
             self._sync_status_state = ("fail", "")
             self._refresh_sync_pill_text()
+            self._update_counters()
         _trim_process_memory()
 
     def _on_browse_game_dir(self) -> None:
         cur = self._current_game_dir()
+        prev_norm = str(cur.resolve()).lower() if (cur and cur.exists()) else ""
         start = str(cur) if cur else r"D:\Games"
         chosen = QFileDialog.getExistingDirectory(self, self._t("dlg_choose_game_dir"), start)
         if not chosen:
@@ -2690,7 +3457,7 @@ class MainWindow(QMainWindow):
         norm = str(Path(chosen).resolve())
         if norm not in self.custom_game_dirs:
             self.custom_game_dirs.append(norm)
-        self._refresh_clients(select_path=norm)
+        self._refresh_clients(select_path=norm, user_switched=(norm.lower() != prev_norm))
         self._save_settings()
 
     def _on_manual_refresh(self) -> None:
@@ -2701,38 +3468,97 @@ class MainWindow(QMainWindow):
     # 回放列表、拖拽与选择
     # =========================================================================
 
+    def _resolve_replay_loc_bundle(
+        self,
+        replay_path: Path,
+        client_loc_bundle: Any,
+        online_cache: dict[str, Any],
+        has_online_any: bool,
+    ) -> Any:
+        """为单条回放按正式服/PT 通道选择瞬态在线汉化词库（无在线包时回退客户端词库）。"""
+        if not has_online_any or self.lang not in ("zh_CN", "zh_TW"):
+            return client_loc_bundle
+        from .extractor.online_l10n import detect_replay_channel, load_online_l10n_bundle
+
+        ch = detect_replay_channel(
+            replay_path=replay_path,
+            data_dir=self.data_dir,
+            store_manifest=self._store_cache.manifest if self._store_cache is not None else None,
+            discovered_clients=self.discovered_clients,
+        )
+        if ch not in online_cache:
+            online_cache[ch] = load_online_l10n_bundle(
+                self.data_dir,
+                preferred_channel=ch,
+                allow_live_fallback=True,
+            )
+        return online_cache.get(ch) or client_loc_bundle
+
     def _scan_replays(self) -> None:
+        from .extractor.online_l10n import has_online_l10n
+
         gdir = self._current_game_dir()
         loc_bundle: Any = None
         if self._store_cache is None and gdir is not None and gdir.is_dir():
             loc_bundle = self._load_transient_localization(gdir)
+        has_online_any = (
+            self.lang in ("zh_CN", "zh_TW")
+            and (has_online_l10n(self.data_dir, "live") or has_online_l10n(self.data_dir, "pt"))
+        )
+        online_cache: dict[str, Any] = {}
 
         try:
             if gdir is None or not gdir.is_dir():
                 self.game_replays = []
             else:
-                self.game_replays = scan_replays_in_game_dir(
+                # 仅当无本地同步缓存时才按通道启用在线包；已有同步缓存时可为跨服回放兜底
+                raw_game = scan_replays_in_game_dir(
                     gdir, store=self._store_cache, loc_bundle=loc_bundle, lang=self.lang
                 )
-                if not self.game_replays and not (gdir / "replays").is_dir():
+                if not raw_game and not (gdir / "replays").is_dir():
                     direct = [
-                        parse_replay_item(p, store=self._store_cache, source="游戏目录", loc_bundle=loc_bundle, lang=self.lang)
+                        parse_replay_item(
+                            p,
+                            store=self._store_cache,
+                            source="游戏目录",
+                            loc_bundle=self._resolve_replay_loc_bundle(p, loc_bundle, online_cache, has_online_any),
+                            lang=self.lang,
+                        )
                         for p in gdir.iterdir()
                         if p.is_file() and p.suffix.lower() == ".korablireplay" and p.name.lower() != "temp.korablireplay"
                     ]
                     direct.sort(key=lambda x: (x.sort_timestamp, x.filename), reverse=True)
-                    self.game_replays = direct
+                    raw_game = direct
+                elif has_online_any and self._store_cache is None:
+                    raw_game = [
+                        parse_replay_item(
+                            it.path,
+                            store=None,
+                            source="游戏目录",
+                            loc_bundle=self._resolve_replay_loc_bundle(it.path, loc_bundle, online_cache, has_online_any),
+                            lang=self.lang,
+                        )
+                        for it in raw_game
+                    ]
+                self.game_replays = raw_game
 
             if self.dropped_replays:
                 self.dropped_replays = [
-                    parse_replay_item(it.path, store=self._store_cache, source="手动拖入", loc_bundle=loc_bundle, lang=self.lang)
+                    parse_replay_item(
+                        it.path,
+                        store=self._store_cache,
+                        source="手动拖入",
+                        loc_bundle=self._resolve_replay_loc_bundle(it.path, loc_bundle, online_cache, has_online_any),
+                        lang=self.lang,
+                    )
                     for it in self.dropped_replays
                     if it.path.is_file()
                 ]
         finally:
+            online_cache.clear()
             if loc_bundle is not None:
                 del loc_bundle
-                gc.collect()
+            gc.collect()
         self._render_list()
 
     def _all_items_merged(self) -> list[ReplayListItem]:
@@ -2823,12 +3649,13 @@ class MainWindow(QMainWindow):
         )
 
         is_rendering = self._render_worker is not None and self._render_worker.isRunning()
+        is_syncing = self._sync_worker is not None and self._sync_worker.isRunning()
         if not is_rendering:
             if sel > 0:
                 self.lbl_sel_summary.setText(self._t("sel_hint_count", n=sel))
                 self.lbl_sel_summary.setStyleSheet("color: #16a580; font-size: 13px; font-weight: bold;")
                 self.btn_render.setText(self._t("btn_start_render_n", n=sel))
-                self.btn_render.setEnabled(True)
+                self.btn_render.setEnabled(not is_syncing)
             else:
                 self.lbl_sel_summary.setText(self._t("sel_hint_empty"))
                 self.lbl_sel_summary.setStyleSheet("")
@@ -2841,23 +3668,32 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, self._t("msg_no_replays_title"), self._t("msg_no_replays_body"))
             return
 
+        from .extractor.online_l10n import has_online_l10n
+
         gdir = self._current_game_dir()
         loc_bundle = self._load_transient_localization(gdir) if (self._store_cache is None and gdir and gdir.is_dir()) else None
+        has_online_any = (
+            self.lang in ("zh_CN", "zh_TW")
+            and (has_online_l10n(self.data_dir, "live") or has_online_l10n(self.data_dir, "pt"))
+        )
+        online_cache: dict[str, Any] = {}
         try:
             existing = {str(it.path.resolve()).lower() for it in self.dropped_replays if it.path.exists()}
             for p in valid:
                 key = str(p.resolve()).lower()
                 self.checked_paths.add(key)
                 if key not in existing:
+                    eff_loc = self._resolve_replay_loc_bundle(p, loc_bundle, online_cache, has_online_any)
                     self.dropped_replays.insert(
                         0,
-                        parse_replay_item(p, store=self._store_cache, source="手动拖入", loc_bundle=loc_bundle, lang=self.lang),
+                        parse_replay_item(p, store=self._store_cache, source="手动拖入", loc_bundle=eff_loc, lang=self.lang),
                     )
                     existing.add(key)
         finally:
+            online_cache.clear()
             if loc_bundle is not None:
                 del loc_bundle
-                gc.collect()
+            gc.collect()
         self.tabs.setCurrentIndex(0)
         self._append_log(f"[Import] Added {len(valid)} .korablireplay file(s).")
         self._render_list()
@@ -2919,7 +3755,8 @@ class MainWindow(QMainWindow):
             self.client_combo, self.btn_browse_game, self.search_edit,
             self.btn_toggle_all, self.btn_import, self.btn_refresh,
             self.res_combo, self.fps_spin, self.speed_slider, self.speed_spin,
-            self.btn_rescan_clients, self.btn_sync_i18n, self.btn_sync_full,
+            self.btn_rescan_clients, self.btn_download_online_l10n,
+            self.btn_sync_i18n, self.btn_sync_full,
             self.lang_combo,
             *self._fps_buttons.values(),
             *self._speed_buttons.values(),
@@ -2934,6 +3771,8 @@ class MainWindow(QMainWindow):
             self._update_counters()
 
     def _on_start_batch_render(self) -> None:
+        if self._sync_worker is not None and self._sync_worker.isRunning():
+            return
         items = self._get_selected_items()
         if not items:
             return
@@ -3070,6 +3909,7 @@ def launch_gui(
         enable_auto_sync=(not is_shot),
         lang_override=lang,
         theme_override=theme,
+        enable_l10n_prompt=(not is_shot),
     )
     win.setWindowIcon(app_icon)
     win.show()

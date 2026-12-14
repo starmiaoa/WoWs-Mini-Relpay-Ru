@@ -417,6 +417,29 @@ def parse_replay(
     container: ReplayContainer = read_replay_container(replay_path)
     if store is None:
         store = load_version_store(container.client_version, data_dir=data_dir)
+        # 若本地已下载 澪刻 LocalizedKorabli 在线汉化包，按回放通道（PT / 正式服，未知回退正式服）自动叠加中文词库
+        try:
+            from ..extractor.online_l10n import (
+                apply_online_l10n_to_store,
+                detect_replay_channel,
+                has_online_l10n,
+            )
+
+            if has_online_l10n(data_dir, "live") or has_online_l10n(data_dir, "pt"):
+                replay_ch = detect_replay_channel(
+                    replay_path=container.path,
+                    meta=container.meta,
+                    data_dir=data_dir,
+                    store_manifest=store.manifest,
+                )
+                apply_online_l10n_to_store(
+                    store,
+                    data_dir=data_dir,
+                    channel=replay_ch,
+                    only_if_missing_local_mod=True,
+                )
+        except Exception:
+            pass
 
     defs = EntityDefinitions(store.entity_defs_dir)
     pmap = get_packet_map(container.client_version)

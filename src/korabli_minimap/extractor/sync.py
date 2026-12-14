@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import asdict, dataclass
@@ -39,6 +40,31 @@ class SyncResult:
     icon_count: int
     font_files: list[str]
     i18n_sources: list[dict[str, Any]]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """先写入同目录临时文件再原子替换，避免并发读取时读到半截或 0 字节 JSON。"""
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """先写入临时文件再原子替换，确保并发读取 PNG/资产时永远完整。"""
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _is_solid_placeholder_png_or_im(im: Any) -> bool:
+    """过滤莱斯塔内置的纯色（如 #FF00D0 洋红方块）缺失材质占位贴图。"""
+    rgba = im if im.mode == "RGBA" else im.convert("RGBA")
+    ext = rgba.getextrema()
+    return (
+        ext[0][0] == ext[0][1]
+        and ext[1][0] == ext[1][1]
+        and ext[2][0] == ext[2][1]
+    )
 
 
 def _parse_space_settings(xml_bytes: bytes) -> dict[str, Any]:
@@ -365,6 +391,9 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
     # 官方消耗品高清图标：
     # - 26.x 及之前提供预光栅化 consumable_*_0.png（120x120 HiDPI，含可用与 _empty）
     # - 27.1+ 移除 *_0.png，改为 ISFP comp_type=7 (Oodle) 压缩的 consumable_*.dds，解码并转为同名 *_0.png
+    # - 同步过滤莱斯塔内置的 117 张纯色（#FF00D0 洋红）缺失材质占位图，避免污染缓存或触发洋红方块
+    from PIL import Image
+
     cons_prefix = "gui/consumables_dds_scale/"
     cons_out = icons_dir / "consumables"
     cons_out.mkdir(parents=True, exist_ok=True)
@@ -375,15 +404,24 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
         if not filename.startswith("consumable_"):
             continue
         if filename.endswith("_0.png"):
-            (cons_out / filename).write_bytes(vfs.read_bytes(entry.path, verify_crc=True))
+            raw_png = vfs.read_bytes(entry.path, verify_crc=True)
+            try:
+                with Image.open(io.BytesIO(raw_png)) as im:
+                    if _is_solid_placeholder_png_or_im(im):
+                        stale = cons_out / filename
+                        if stale.is_file():
+                            stale.unlink(missing_ok=True)
+                        extracted_cons_names.add(filename.lower())
+                        continue
+            except Exception:
+                continue
+            _atomic_write_bytes(cons_out / filename, raw_png)
             extracted_cons_names.add(filename.lower())
             extracted += 1
         elif filename.lower().endswith(".dds"):
             dds_entries.append((entry, filename))
 
     if dds_entries:
-        from PIL import Image
-
         for entry, filename in dds_entries:
             out_png_name = f"{filename[:-4]}_0.png"
             if out_png_name.lower() in extracted_cons_names:
@@ -391,7 +429,16 @@ def _extract_official_icons(vfs: KorabliVFS, icons_dir: Path) -> int:
             try:
                 dds_bytes = vfs.read_bytes(entry.path, verify_crc=True)
                 with Image.open(io.BytesIO(dds_bytes)) as im:
-                    im.convert("RGBA").save(cons_out / out_png_name, format="PNG")
+                    rgba = im.convert("RGBA")
+                    if _is_solid_placeholder_png_or_im(rgba):
+                        stale = cons_out / out_png_name
+                        if stale.is_file():
+                            stale.unlink(missing_ok=True)
+                        extracted_cons_names.add(out_png_name.lower())
+                        continue
+                    buf = io.BytesIO()
+                    rgba.save(buf, format="PNG")
+                _atomic_write_bytes(cons_out / out_png_name, buf.getvalue())
                 extracted_cons_names.add(out_png_name.lower())
                 extracted += 1
             except Exception:
@@ -453,10 +500,11 @@ def sync_client_data(
     out_dir = Path(data_dir) / "versions" / client.short_version
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    loc = load_localization(client)
+    loc = load_localization(client, data_dir=data_dir)
     loc_dict = extract_game_localization_dict(loc)
-    (out_dir / "localization.json").write_text(
-        json.dumps(loc_dict, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "localization.json",
+        json.dumps(loc_dict, ensure_ascii=False, indent=2),
     )
 
     # 若仅更新汉化，尝试原地更新已存在的 ships.json 和 maps/*/meta.json
@@ -472,7 +520,7 @@ def sync_client_data(
                 s["ru_name"] = loc.ship_name_ru(idx, fallback=s.get("internal_name", idx))
             if any("\u4e00" <= ch <= "\u9fff" for ch in s.get("zh_name", "")):
                 zh_hits += 1
-        ships_file.write_text(json.dumps(ships, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(ships_file, json.dumps(ships, ensure_ascii=False, indent=2))
 
         maps_dir = out_dir / "maps"
         map_count = 0
@@ -482,7 +530,7 @@ def sync_client_data(
                 sname = meta.get("space_name", meta_path.parent.name)
                 meta["zh_name"] = loc.map_name_zh(sname)
                 meta["ru_name"] = loc.map_name_ru(sname)
-                meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
                 map_count += 1
 
         font_files = _extract_mod_fonts(loc, out_dir / "fonts")
@@ -492,7 +540,7 @@ def sync_client_data(
         manifest["i18n_sources"] = [asdict(s) for s in loc.sources]
         manifest["ship_zh_hit_count"] = zh_hits
         manifest["font_files"] = font_files
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
 
         return SyncResult(
             version=client.short_version,
@@ -527,17 +575,21 @@ def sync_client_data(
     consumable_types, consumable_type_raw_names = _parse_consumable_types_xml(vfs)
     ribbons_catalog = _parse_ribbon_classification_xml(vfs)
 
-    (out_dir / "ships.json").write_text(
-        json.dumps(ships, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "ships.json",
+        json.dumps(ships, ensure_ascii=False, indent=2),
     )
-    (out_dir / "projectiles.json").write_text(
-        json.dumps(projectiles, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "projectiles.json",
+        json.dumps(projectiles, ensure_ascii=False, indent=2),
     )
-    (out_dir / "consumables.json").write_text(
-        json.dumps(consumables, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "consumables.json",
+        json.dumps(consumables, ensure_ascii=False, indent=2),
     )
-    (out_dir / "aircrafts.json").write_text(
-        json.dumps(aircrafts, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "aircrafts.json",
+        json.dumps(aircrafts, ensure_ascii=False, indent=2),
     )
     consumable_catalog = {
         "consumable_types": consumable_types,
@@ -546,9 +598,9 @@ def sync_client_data(
         "ship_abilities": ship_abilities,
         "modifiers": consumable_modifiers,
     }
-    (out_dir / "consumable_catalog.json").write_text(
+    _atomic_write_text(
+        out_dir / "consumable_catalog.json",
         json.dumps(consumable_catalog, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
     )
 
     map_filter = {m.replace("spaces/", "").strip("/").lower() for m in map_names} if map_names else None
@@ -586,8 +638,9 @@ def sync_client_data(
         "font_files": font_files,
         "i18n_sources": [asdict(s) for s in loc.sources],
     }
-    (out_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        out_dir / "manifest.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2),
     )
 
     return SyncResult(

@@ -153,13 +153,11 @@ DEFAULT_CONSUMABLE_ICON_BY_TYPE: dict[str, str] = {
     "callFighters": "PCY035_CallFighters",
     "regenerateHealth": "PCY036_RegenerateHealth",
     "depthCharges": "PCY044_DepthCharges",
-    "hydrophone": "PCY045_Hydrophone",
     "fastRudders": "PCY046_FastDeepRudders",
     "subsEnergyFreeze": "PCY047_SubmarineEnergyFreeze",
-    "submarineLocator": "PCY048_SubmarineLocator",
     "planeSmokeGenerator": "PCY049_PlaneSmokeGenerator",
     "vampireDamage": "PCY051_VampireDamage",
-    "supportBuoy": "PCY053_SupportBuoy",
+    "supportBuoy": "PCY053_SupportBuoy_RU",
     "massHeal": "PCY054_MassHeal",
 }
 

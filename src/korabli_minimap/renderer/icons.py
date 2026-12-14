@@ -71,31 +71,42 @@ DEATH_ID_TO_FRAG_ICON = {
 }
 
 CONSUMABLE_TYPE_TO_DEFAULT_ICON: dict[str, tuple[str, ...]] = {
-    "crashCrew": ("PCY009_CrashCrewPremium", "PCY001_CrashCrew"),
-    "regenCrew": ("PCY010_RegenCrewPremium", "PCY002_RegenCrew"),
+    "crashCrew": ("PCY009_CrashCrewPremium",),
+    "regenCrew": ("PCY010_RegenCrewPremium",),
     "airDefenseDisp": ("PCY011_AirDefenseDispPremium", "PCY003_AirDefenseDisp"),
     "fighter": ("PCY012_FighterPremium", "PCY004_Fighter"),
     "scout": ("PCY013_SpotterPremium", "PCY005_Spotter"),
     "smokeGenerator": ("PCY014_SmokeGeneratorPremium", "PCY006_SmokeGenerator"),
-    "speedBoosters": ("PCY015_SpeedBoosterPremium", "PCY007_SpeedBooster"),
-    "sonar": ("PCY016_SonarSearchPremium", "PCY008_SonarSearch"),
-    "torpedoReloader": ("PCY018_TorpedoReloaderPremium", "PCY017_TorpedoReloader"),
-    "rls": ("PCY020_RLSSearchPremium", "PCY019_RLSSearch"),
-    "artilleryBoosters": ("PCY022_ArtilleryBoosterPremium", "PCY021_ArtilleryBooster"),
+    "speedBoosters": ("PCY015_SpeedBoosterPremium",),
+    "sonar": ("PCY016_SonarSearchPremium",),
+    "torpedoReloader": ("PCY018_TorpedoReloaderPremium",),
+    "rls": ("PCY020_RLSSearchPremium",),
+    "artilleryBoosters": ("PCY022_ArtilleryBoosterPremium",),
     "healForsage": ("PCY034_ForsageBooster",),
     "callFighters": ("PCY035_CallFighters",),
     "regenerateHealth": ("PCY036_RegenerateHealth",),
     "depthCharges": ("PCY044_DepthCharges",),
-    "hydrophone": ("PCY045_Hydrophone",),
+    "hydrophone": (),
     "fastRudders": ("PCY046_FastDeepRudders",),
     "subsEnergyFreeze": ("PCY047_SubmarineEnergyFreeze",),
-    "submarineLocator": ("PCY048_SubmarineLocator",),
+    "submarineLocator": (),
     "planeSmokeGenerator": ("PCY049_PlaneSmokeGenerator",),
     "vampireDamage": ("PCY051_VampireDamage",),
     "shield": ("PCY052_Shield",),
-    "supportBuoy": ("PCY053_SupportBuoy",),
+    "supportBuoy": ("PCY053_SupportBuoy_RU", "PCY053_SupportBuoy_US"),
     "massHeal": ("PCY054_MassHeal",),
 }
+
+
+def is_solid_placeholder_image(img: Image.Image) -> bool:
+    """检测莱斯塔客户端内置的纯色缺失材质占位贴图（如 117 张 #FF00D0 洋红方块）。"""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    ext = rgba.getextrema()
+    return (
+        ext[0][0] == ext[0][1]
+        and ext[1][0] == ext[1][1]
+        and ext[2][0] == ext[2][1]
+    )
 
 
 class GameIconFactory:
@@ -528,16 +539,26 @@ class GameIconFactory:
                     if empty:
                         cand_empty = cdir / f"consumable_{sk}_empty_0.png"
                         if cand_empty.is_file():
-                            with Image.open(cand_empty) as src:
-                                raw = src.convert("RGBA")
-                            needs_dim = False
-                            break
+                            try:
+                                with Image.open(cand_empty) as src:
+                                    loaded = src.convert("RGBA")
+                                if not is_solid_placeholder_image(loaded):
+                                    raw = loaded
+                                    needs_dim = False
+                                    break
+                            except OSError:
+                                pass
                     cand_norm = cdir / f"consumable_{sk}_0.png"
                     if cand_norm.is_file():
-                        with Image.open(cand_norm) as src:
-                            raw = src.convert("RGBA")
-                        needs_dim = empty
-                        break
+                        try:
+                            with Image.open(cand_norm) as src:
+                                loaded = src.convert("RGBA")
+                            if not is_solid_placeholder_image(loaded):
+                                raw = loaded
+                                needs_dim = empty
+                                break
+                        except OSError:
+                            pass
 
         if raw is not None:
             if raw.width == size and raw.height == size:
