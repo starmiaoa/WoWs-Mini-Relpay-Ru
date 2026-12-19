@@ -81,3 +81,9 @@ uv sync --extra dev
 - Компоновка экрана и общая идея рендера вдохновлены [WoWs-Builder-Team/minimap_renderer](https://github.com/WoWs-Builder-Team/minimap_renderer)
 - Стиль боковых ушей команд вдохновлён модом Tactical-Tech от BattleFrame
 - Названия кораблей и шрифты при наличии автоматически подхватываются из установленных модов локализации (например, LocalizedKorabli)
+
+---
+
+## Лицензия
+
+Проект распространяется под лицензией [GNU General Public License v3.0 (GPL-3.0)](../LICENSE).

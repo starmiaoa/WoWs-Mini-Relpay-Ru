@@ -80,3 +80,9 @@ uv sync --extra dev
 - 画面布局与渲染思路参考了 [WoWs-Builder-Team/minimap_renderer](https://github.com/WoWs-Builder-Team/minimap_renderer)
 - 侧边舰队面板风格参考了 BattleFrame 的 Tactical-Tech 模组
 - 中文船名与字体默认读取玩家本地安装的汉化 mod（如 澪刻 LocalizedKorabli）
+
+---
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。

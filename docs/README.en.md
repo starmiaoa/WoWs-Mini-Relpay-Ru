@@ -81,3 +81,9 @@ uv sync --extra dev
 - Overall layout and rendering concept inspired by [WoWs-Builder-Team/minimap_renderer](https://github.com/WoWs-Builder-Team/minimap_renderer)
 - Team side-panel style inspired by BattleFrame's Tactical-Tech mod
 - Localized ship names and fonts are read directly from your installed localization mods (such as LocalizedKorabli) when present
+
+---
+
+## License
+
+This project is licensed under the [GNU General Public License v3.0 (GPL-3.0)](../LICENSE).

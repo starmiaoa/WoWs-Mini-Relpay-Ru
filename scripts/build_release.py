@@ -20,6 +20,7 @@ PACKAGING_DIR = PROJECT_ROOT / "packaging"
 ENTRY_SCRIPT = PACKAGING_DIR / "entry_gui.py"
 ICON_PATH = PACKAGING_DIR / "app_icon.ico"
 INNO_SCRIPT = PACKAGING_DIR / "installer.iss"
+LICENSE_PATH = PROJECT_ROOT / "LICENSE"
 README_FILES: tuple[str, ...] = (
     "README.ZH-CN.txt",
     "README.ZH-TW.txt",
@@ -109,7 +110,7 @@ def _ensure_icon() -> Path:
 
 
 def _copy_readme_files(dest_dir: Path) -> list[Path]:
-    """复制全部 4 语发布快速指南到独立发布目录。"""
+    """复制全部 4 语发布快速指南与 LICENSE 到独立发布目录。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
     for filename in README_FILES:
@@ -119,6 +120,10 @@ def _copy_readme_files(dest_dir: Path) -> list[Path]:
         dst = dest_dir / filename
         shutil.copyfile(src, dst)
         copied.append(dst)
+    if LICENSE_PATH.is_file():
+        dst_lic = dest_dir / "LICENSE"
+        shutil.copyfile(LICENSE_PATH, dst_lic)
+        copied.append(dst_lic)
     return copied
 
 
